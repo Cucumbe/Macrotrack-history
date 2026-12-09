@@ -5445,7 +5445,7 @@ function renderNutritionDetails(){
 }
 
 // ---------------- PRIVATE TROUBLESHOOTING LOG ----------------
-const DIAG_KEY="macrotrack_diagnostics_v1",APP_VERSION="2.18.42";
+const DIAG_KEY="macrotrack_diagnostics_v1",APP_VERSION="2.18.43";
 // App, service worker and Cloudflare Worker ship under one MacroTrack release version.
 // Render locally: the footer must not make a network request just to display the version.
 const appVersionFooter=document.getElementById("appVersionFooter");
@@ -6560,13 +6560,14 @@ function estimateStableWeightMaintenance(profileData,startDate,endDate){
   'Systematic dietary under-reporting or over-reporting and differences between logged and unlogged days are not corrected or identifiable from these records alone. Diary completeness does not establish intake accuracy.',
   'Unconfirmed and Partial days are never imputed as zero. Explicitly excluded days remain excluded. Soft review flags do not automatically remove otherwise eligible days.',
   'The ±3% weight-change equivalence margin is an engineering interpretation informed by a published long-term weight-maintenance proposal; it is not a universal clinical standard.',
-  'Synthetic linearly interpolated weight records are used only to bridge the 14-day data-gap eligibility check. They are excluded from the weight trend fit, bootstrap, measurement count and uncertainty interval; they add no independent empirical evidence.'
+  'Synthetic linearly interpolated weight records are used only to bridge the 14-day data-gap eligibility check. They are excluded from the weight trend fit, bootstrap, measurement count and uncertainty interval; they add no independent empirical evidence.',
+  'Synthetic diary gap-bridge markers split long runs of wholly unobserved dates only for the maximum-run eligibility check. They do not mark dates Complete, add diary entries or calories, increase coverage, or enter intake averages and uncertainty calculations.'
 ]};
  if(!calendarDays){result.reasonCodes.push('valid_explicit_observation_dates_required');return result;}
  if(endDate>today()){result.reasonCodes.push('observation_period_cannot_end_in_future');return result;}
  if(calendarDays<MAINTENANCE_D1_RULES.minimumCalendarDays)result.reasonCodes.push('observation_period_too_short');
  const eventsByDate=maintenanceLatestEvents(events),globalIntegrity=getLoggingGlobalIntegrityIssues(foodsForProfile),eligible=[],daily=[],completeDates=[],explicitExcludedDates=[],partialDates=[],notConfirmedDates=[],hardIssueDates=[],softFlagEligibleDates=[];
- let weekdayEligible=0,weekdayTotal=0,weekendEligible=0,weekendTotal=0,maxMissingRun=0,currentMissingRun=0;const missingRunLengths=[];
+ let weekdayEligible=0,weekdayTotal=0,weekendEligible=0,weekendTotal=0,maxMissingRun=0,currentMissingRun=0;const missingRunLengths=[],diaryStatusRows=[],foodDatesWithEntries=new Set(foodsForProfile.map(entry=>entry?.date).filter(validIsoDate));
  for(let offset=0;offset<calendarDays;offset++){
   const date=addIsoDays(startDate,offset),day=maintenanceDayDecision(date,foodsForProfile,eventsByDate,globalIntegrity),dayNumber=new Date(date+'T12:00:00').getDay(),weekend=dayNumber===0||dayNumber===6;
   if(weekend)weekendTotal++;else weekdayTotal++;
@@ -6575,6 +6576,7 @@ function estimateStableWeightMaintenance(profileData,startDate,endDate){
   const hardFlags=getLoggingEntryIntegrityFlags(date,foodsForProfile),dayTotal=day.status==='complete'&&day.decision!=='exclude'&&!hardFlags.length?loggingQualityDayTotal(date,foodsForProfile):null;
   const isEligible=day.status==='complete'&&day.decision!=='exclude'&&!hardFlags.length&&dayTotal!==null;
   if(hardFlags.length)hardIssueDates.push(date);
+  diaryStatusRows.push({date,eligible:isEligible,bridgeable:day.status==='not_confirmed'&&day.decision!=='exclude'&&!hardFlags.length&&!foodDatesWithEntries.has(date)});
   if(isEligible){
    const rows=foodsForProfile.filter(entry=>entry?.date===date),hasSoftDuplicate=rows.length>1&&globalIntegrity.total===0&&(()=>{const signatures=new Set(rows.map(loggingQualityDuplicateSignature));return signatures.size<rows.length;})();
    eligible.push(date);daily.push({date,kcal:dayTotal,decision:day.decision});if(hasSoftDuplicate)softFlagEligibleDates.push(date);
@@ -6582,9 +6584,10 @@ function estimateStableWeightMaintenance(profileData,startDate,endDate){
   }else{currentMissingRun++;maxMissingRun=Math.max(maxMissingRun,currentMissingRun);}
  }
  if(currentMissingRun>0)missingRunLengths.push(currentMissingRun);
- const missingRunDistribution={runCount:missingRunLengths.length,oneDayRuns:missingRunLengths.filter(length=>length===1).length,twoToThreeDayRuns:missingRunLengths.filter(length=>length>=2&&length<=3).length,fourToSevenDayRuns:missingRunLengths.filter(length=>length>=4&&length<=7).length,eightToFourteenDayRuns:missingRunLengths.filter(length=>length>=8&&length<=14).length,overFourteenDayRuns:missingRunLengths.filter(length=>length>14).length,longestRunDays:maxMissingRun};
+ const diaryGapSummary=dynamicTdeeMissingRunSummary(diaryStatusRows,MAINTENANCE_D1_RULES.maximumMissingRunDays);
+ const missingRunDistribution={runCount:missingRunLengths.length,oneDayRuns:missingRunLengths.filter(length=>length===1).length,twoToThreeDayRuns:missingRunLengths.filter(length=>length>=2&&length<=3).length,fourToSevenDayRuns:missingRunLengths.filter(length=>length>=4&&length<=7).length,eightToFourteenDayRuns:missingRunLengths.filter(length=>length>=8&&length<=14).length,overFourteenDayRuns:missingRunLengths.filter(length=>length>14).length,longestRunDays:maxMissingRun,longestRunDaysAfterBridging:diaryGapSummary.longestRunDaysAfterBridging,syntheticBridgeMarkers:diaryGapSummary.syntheticBridgeMarkers,syntheticBridgeDates:diaryGapSummary.syntheticBridgeDates};
  const weekdayCoverage=weekdayTotal?weekdayEligible/weekdayTotal:0,weekendCoverage=weekendTotal?weekendEligible/weekendTotal:0,coverage=eligible.length/calendarDays,weekdayWeekendDifference=Math.abs(weekdayCoverage-weekendCoverage);
- const diaryCounts={calendarDays,completeDiaryDays:completeDates.length,completeDiaryDayPercent:completeDates.length/calendarDays*100,eligibleCompleteDays:eligible.length,eligibleDayPercent:coverage*100,partialDays:partialDates.length,notConfirmedDays:notConfirmedDates.length,unconfirmedDays:partialDates.length+notConfirmedDates.length,explicitlyExcludedDays:explicitExcludedDates.length,hardIntegrityDays:hardIssueDates.length,weekdayEligibleDays:weekdayEligible,weekdayCalendarDays:weekdayTotal,weekdayCoveragePercent:weekdayCoverage*100,weekendEligibleDays:weekendEligible,weekendCalendarDays:weekendTotal,weekendCoveragePercent:weekendCoverage*100,maximumConsecutiveNonEligibleDays:maxMissingRun,nonEligibleRunDistribution:missingRunDistribution,softDuplicateFlaggedEligibleDays:softFlagEligibleDates.length,globalIntegrityIssues:globalIntegrity};
+ const diaryCounts={calendarDays,completeDiaryDays:completeDates.length,completeDiaryDayPercent:completeDates.length/calendarDays*100,eligibleCompleteDays:eligible.length,eligibleDayPercent:coverage*100,partialDays:partialDates.length,notConfirmedDays:notConfirmedDates.length,unconfirmedDays:partialDates.length+notConfirmedDates.length,explicitlyExcludedDays:explicitExcludedDates.length,hardIntegrityDays:hardIssueDates.length,weekdayEligibleDays:weekdayEligible,weekdayCalendarDays:weekdayTotal,weekdayCoveragePercent:weekdayCoverage*100,weekendEligibleDays:weekendEligible,weekendCalendarDays:weekendTotal,weekendCoveragePercent:weekendCoverage*100,maximumConsecutiveNonEligibleDays:maxMissingRun,maximumConsecutiveNonEligibleDaysAfterBridging:diaryGapSummary.longestRunDaysAfterBridging,syntheticDiaryGapBridgeMarkers:diaryGapSummary.syntheticBridgeMarkers,nonEligibleRunDistribution:missingRunDistribution,softDuplicateFlaggedEligibleDays:softFlagEligibleDates.length,globalIntegrityIssues:globalIntegrity};
  result.diaryCoverage={eligibleDayPercent:coverage*100,completeDiaryDayPercent:completeDates.length/calendarDays*100,weekdayCoveragePercent:weekdayCoverage*100,weekendCoveragePercent:weekendCoverage*100,weekdayWeekendDifferencePercentagePoints:weekdayWeekendDifference*100,missingRunDistribution};
  const invalidWeightDateRecords=weightsForProfile.filter(entry=>!validIsoDate(entry?.date)).length;
  const validWeightRows=weightsForProfile.filter(entry=>validIsoDate(entry?.date)&&entry.date>=startDate&&entry.date<=endDate&&entry?.kg!==null&&entry?.kg!==undefined&&entry?.kg!==''&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0);
@@ -6609,7 +6612,7 @@ function estimateStableWeightMaintenance(profileData,startDate,endDate){
   [weekdayCoverage>=MAINTENANCE_D1_RULES.minimumWeekdayCoverage,'insufficient_weekday_coverage'],
   [weekendCoverage>=MAINTENANCE_D1_RULES.minimumWeekendCoverage,'insufficient_weekend_coverage'],
   [weekdayWeekendDifference<=MAINTENANCE_D1_RULES.maximumWeekdayWeekendCoverageDifference,'weekday_weekend_coverage_imbalance'],
-  [maxMissingRun<=MAINTENANCE_D1_RULES.maximumMissingRunDays,'missing_day_run_too_long'],
+  [diaryGapSummary.longestRunDaysAfterBridging<=MAINTENANCE_D1_RULES.maximumMissingRunDays,'missing_day_run_too_long'],
   [weightObservations.length>=MAINTENANCE_D1_RULES.minimumWeightMeasurementDays,'insufficient_weight_measurement_days'],
   [weightSpan>=MAINTENANCE_D1_RULES.minimumWeightObservationSpanDays,'insufficient_weight_observation_span'],
   [weightGaps.length>0&&maximumWeightGap<=MAINTENANCE_D1_RULES.maximumWeightMeasurementGapDays,'weight_measurement_gap_too_long'],
@@ -6788,11 +6791,27 @@ function dynamicTdeeTrendDiagnostics(points){
  for(let lag=1;lag<=lagLimit;lag++){const weight=1-lag/(lagLimit+1);let cross=0;for(let index=lag;index<n;index++)cross+=z[index]*residual[index]*z[index-lag]*residual[index-lag];robustMeat+=2*weight*cross}
  const variance=Math.max(0,robustMeat*(n/(n-2))/(sxx*sxx)),se=Math.sqrt(variance);return {slopeKgPerDay:slope,standardErrorKgPerDay:se,tStatistic:se>0?slope/se:null,observations:n,lagLimit};
 }
-function dynamicTdeeMissingRunSummary(dailyRows){
- const missing=dailyRows.filter(day=>!day.eligible),runs=[];let current=0;
- for(const day of dailyRows){if(!day.eligible)current++;else if(current){runs.push(current);current=0}}
- if(current)runs.push(current);
- return {missingDays:missing.length,runCount:runs.length,oneDayRuns:runs.filter(value=>value===1).length,twoToThreeDayRuns:runs.filter(value=>value>=2&&value<=3).length,fourToSevenDayRuns:runs.filter(value=>value>=4&&value<=7).length,eightToFourteenDayRuns:runs.filter(value=>value>=8&&value<=14).length,overFourteenDayRuns:runs.filter(value=>value>14).length,longestRunDays:runs.length?Math.max(...runs):0};
+function dynamicTdeeMissingRunSummary(dailyRows,maximumRunDays= DYNAMIC_TDEE_D2_RULES.maximumMissingRunDays){
+ const missing=(Array.isArray(dailyRows)?dailyRows:[]).filter(day=>!day.eligible),runs=[];let current=[];
+ for(const day of Array.isArray(dailyRows)?dailyRows:[]){if(!day.eligible)current.push(day);else if(current.length){runs.push(current);current=[]}}
+ if(current.length)runs.push(current);
+ const bridgeDates=[];
+ for(const run of runs){
+  if(run.length<=maximumRunDays||!run.every(day=>day.bridgeable===true))continue;
+  const needed=Math.ceil((run.length-maximumRunDays)/(maximumRunDays+1));
+  for(let index=1;index<=needed;index++){
+   const bridgeIndex=Math.min(run.length-1,index*(maximumRunDays+1)-1),date=run[bridgeIndex]?.date;
+   if(date)bridgeDates.push(date);
+  }
+ }
+ const bridgeSet=new Set(bridgeDates),bridgedRuns=[];current=[];
+ for(const day of Array.isArray(dailyRows)?dailyRows:[]){
+  if(!day.eligible&&!bridgeSet.has(day.date))current.push(day);
+  else if(current.length){bridgedRuns.push(current);current=[]}
+ }
+ if(current.length)bridgedRuns.push(current);
+ const originalLengths=runs.map(run=>run.length),bridgedLengths=bridgedRuns.map(run=>run.length),longestOriginal=originalLengths.length?Math.max(...originalLengths):0,longestAfter=bridgedLengths.length?Math.max(...bridgedLengths):0;
+ return {missingDays:missing.length,runCount:runs.length,oneDayRuns:originalLengths.filter(value=>value===1).length,twoToThreeDayRuns:originalLengths.filter(value=>value>=2&&value<=3).length,fourToSevenDayRuns:originalLengths.filter(value=>value>=4&&value<=7).length,eightToFourteenDayRuns:originalLengths.filter(value=>value>=8&&value<=14).length,overFourteenDayRuns:originalLengths.filter(value=>value>14).length,longestRunDays:longestOriginal,longestRunDaysAfterBridging:longestAfter,syntheticBridgeMarkers:bridgeDates.length,syntheticBridgeDates:bridgeDates};
 }
 function dynamicTdeeZeroIntakeRunSummary(dailyRows){
  let current=0,maximum=0,runCount=0;
@@ -6822,7 +6841,8 @@ function calibrateDynamicTDEE(profileData,modelInputs,startDate,endDate,options=
   'Recorded zero-intake days are passed to the Hall model unchanged. This establishes mathematical/numerical handling for the tested horizon, not clinical validation for prolonged fasting. Longer zero-intake sequences may stop when a physiological compartment reaches a non-admissible boundary; no intake floor or clipping is applied.',
   'No activity-change parameter, reporting-bias parameter, or body-composition parameter is fitted. Changes in activity, reporting accuracy and model misspecification can produce similar weight trajectories.',
   'The reported baseline expenditure is conditional on the single-PAL Hall model and the fixed physiological inputs. It is not a direct measurement of actual TDEE.',
-  'Synthetic linearly interpolated weight records are used only to bridge the 14-day data-gap eligibility check. They are excluded from PAL fitting, training/holdout splits, residual diagnostics, bootstrap and uncertainty intervals; they add no independent empirical evidence.'
+  'Synthetic linearly interpolated weight records are used only to bridge the 14-day data-gap eligibility check. They are excluded from PAL fitting, training/holdout splits, residual diagnostics, bootstrap and uncertainty intervals; they add no independent empirical evidence.',
+  'Synthetic diary gap-bridge markers split long runs of wholly unobserved dates only for the maximum-run eligibility check. They do not mark dates Complete, add diary entries or calories, increase coverage, or enter intake averages and uncertainty calculations.'
  ],caveats:[
   'Diary completeness is not diary accuracy. Systematic under-reporting or over-reporting is not identifiable separately from baseline expenditure using diary intake and scale weight alone.',
   'Unobserved activity changes are not measured by the current workout records. A single constant PAL cannot reconstruct activity changes; held-out prediction and residual-drift checks can reject some but not all such cases.',
@@ -6831,7 +6851,8 @@ function calibrateDynamicTDEE(profileData,modelInputs,startDate,endDate,options=
   'The Hall equations can numerically represent isolated and repeated zero-intake inputs over tested finite horizons, but this is not evidence that the model is clinically validated as a prolonged-fasting estimator. When tissue compartments become non-admissible, simulation is refused without clipping.',
   'The model response to sustained energy imbalance is slow; Hall et al. report a roughly one-year half-time for the adult body-weight response. Short records cannot reliably identify baseline expenditure.',
   'An uncertainty interval captures the fitted parameter uncertainty under this model and residual process. It does not include systematic reporting bias, unobserved activity changes, or all physiological model uncertainty.',
-  'Synthetic linearly interpolated weight records are used only to bridge the 14-day data-gap eligibility check. They are excluded from PAL fitting, training/holdout splits, residual diagnostics, bootstrap and uncertainty intervals; they add no independent empirical evidence.'
+  'Synthetic linearly interpolated weight records are used only to bridge the 14-day data-gap eligibility check. They are excluded from PAL fitting, training/holdout splits, residual diagnostics, bootstrap and uncertainty intervals; they add no independent empirical evidence.',
+  'Synthetic diary gap-bridge markers split long runs of wholly unobserved dates only for the maximum-run eligibility check. They do not mark dates Complete, add diary entries or calories, increase coverage, or enter intake averages and uncertainty calculations.'
  ]};
  const refuse=code=>{if(!result.reasonCodes.includes(code))result.reasonCodes.push(code);return result};
  if(!calendarDays||calendarDays>3650)return refuse('valid_observation_period_of_365_to_3650_days_required');
@@ -6854,7 +6875,7 @@ function calibrateDynamicTDEE(profileData,modelInputs,startDate,endDate,options=
  result.observationDates.calibrationStart=initialDate;
  const effectiveCalendarDays=dayDifference(initialDate,endDate)+1;if(effectiveCalendarDays<rules.minimumCalendarDays)return refuse('effective_calibration_period_too_short');
  let eligible=[],complete=0,partial=0,notConfirmed=0,excluded=0,hardIssueDays=0,softFlagDays=0,weekdayEligible=0,weekendEligible=0,weekdayTotal=0,weekendTotal=0,zeroIntakeDays=0;
- const dailyRows=[];
+ const dailyRows=[],foodDatesWithEntries=new Set(foods.map(entry=>entry?.date).filter(validIsoDate));
  for(let offset=0;offset<effectiveCalendarDays;offset++){
   const date=addIsoDays(initialDate,offset),day=maintenanceDayDecision(date,foods,eventsByDate,globalIntegrity),weekend=[0,6].includes(new Date(date+'T12:00:00').getDay());
   if(weekend)weekendTotal++;else weekdayTotal++;
@@ -6868,13 +6889,13 @@ function calibrateDynamicTDEE(profileData,modelInputs,startDate,endDate,options=
    eligible.push({date,kcal:total,decision:day.decision});if(weekend)weekendEligible++;else weekdayEligible++;
    const rows=foods.filter(row=>row?.date===date);if(rows.length>1&&(()=>{const signatures=new Set(rows.map(loggingQualityDuplicateSignature));return signatures.size<rows.length})())softFlagDays++;
   }
-  dailyRows.push({date,eligible:isEligible,kcal:isEligible?total:null,status:day.status,decision:day.decision,hardIntegrity:hard.length>0});
+  dailyRows.push({date,eligible:isEligible,kcal:isEligible?total:null,status:day.status,decision:day.decision,hardIntegrity:hard.length>0,bridgeable:day.status==='not_confirmed'&&day.decision!=='exclude'&&!hard.length&&!foodDatesWithEntries.has(date)});
  }
- const coverage=eligible.length/effectiveCalendarDays,weekdayCoverage=weekdayTotal?weekdayEligible/weekdayTotal:0,weekendCoverage=weekendTotal?weekendEligible/weekendTotal:0,coverageDifference=Math.abs(weekdayCoverage-weekendCoverage),missingRuns=dynamicTdeeMissingRunSummary(dailyRows),zeroRuns=dynamicTdeeZeroIntakeRunSummary(dailyRows),observedMean=eligible.length?eligible.reduce((sum,item)=>sum+item.kcal,0)/eligible.length:null;
- result.counts={...result.counts,effectiveCalendarDays,completeDiaryDays:complete,completeDiaryDayPercent:complete/effectiveCalendarDays*100,eligibleCompleteDays:eligible.length,eligibleDayPercent:coverage*100,partialDays:partial,notConfirmedDays:notConfirmed,unconfirmedDays:partial+notConfirmed,explicitlyExcludedDays:excluded,hardIntegrityDays:hardIssueDays,softDuplicateFlaggedEligibleDays:softFlagDays,weekdayCoveragePercent:weekdayCoverage*100,weekendCoveragePercent:weekendCoverage*100,maximumConsecutiveNonEligibleDays:missingRuns.longestRunDays,missingRunDistribution:missingRuns,zeroCalorieCompleteDays:zeroRuns.zeroIntakeDays,maximumConsecutiveZeroCalorieCompleteDays:zeroRuns.maximumConsecutiveZeroIntakeDays};
+ const coverage=eligible.length/effectiveCalendarDays,weekdayCoverage=weekdayTotal?weekdayEligible/weekdayTotal:0,weekendCoverage=weekendTotal?weekendEligible/weekendTotal:0,coverageDifference=Math.abs(weekdayCoverage-weekendCoverage),missingRuns=dynamicTdeeMissingRunSummary(dailyRows,rules.maximumMissingRunDays),zeroRuns=dynamicTdeeZeroIntakeRunSummary(dailyRows),observedMean=eligible.length?eligible.reduce((sum,item)=>sum+item.kcal,0)/eligible.length:null;
+ result.counts={...result.counts,effectiveCalendarDays,completeDiaryDays:complete,completeDiaryDayPercent:complete/effectiveCalendarDays*100,eligibleCompleteDays:eligible.length,eligibleDayPercent:coverage*100,partialDays:partial,notConfirmedDays:notConfirmed,unconfirmedDays:partial+notConfirmed,explicitlyExcludedDays:excluded,hardIntegrityDays:hardIssueDays,softDuplicateFlaggedEligibleDays:softFlagDays,weekdayCoveragePercent:weekdayCoverage*100,weekendCoveragePercent:weekendCoverage*100,maximumConsecutiveNonEligibleDays:missingRuns.longestRunDays,maximumConsecutiveNonEligibleDaysAfterBridging:missingRuns.longestRunDaysAfterBridging,syntheticDiaryGapBridgeMarkers:missingRuns.syntheticBridgeMarkers,missingRunDistribution:missingRuns,zeroCalorieCompleteDays:zeroRuns.zeroIntakeDays,maximumConsecutiveZeroCalorieCompleteDays:zeroRuns.maximumConsecutiveZeroIntakeDays};
  result.diaryCoverage={eligibleDayPercent:coverage*100,completeDayPercent:complete/effectiveCalendarDays*100,weekdayCoveragePercent:weekdayCoverage*100,weekendCoveragePercent:weekendCoverage*100,weekdayWeekendDifferencePercentagePoints:coverageDifference*100,missingRunDistribution:missingRuns};
  result.baselineMissingDayScenario={applied:missingRuns.missingDays>0,missingDays:missingRuns.missingDays,assumedDailyIntakeKcal:missingRuns.missingDays>0?observedMean:null,assumption:missingRuns.missingDays>0?'For the central conditional fit only, each unobserved day is assigned 100% of the observed eligible-day mean as an explicitly labelled scenario. This is not an imputed diary record or a claim about actual intake.': 'No missing-day intake assumption was needed.'};
- const sufficiency=[[coverage>=rules.minimumEligibleDiaryCoverage,'insufficient_complete_diary_coverage'],[weekdayCoverage>=rules.minimumWeekdayCoverage,'insufficient_weekday_coverage'],[weekendCoverage>=rules.minimumWeekendCoverage,'insufficient_weekend_coverage'],[coverageDifference<=rules.maximumWeekdayWeekendCoverageDifference,'weekday_weekend_coverage_imbalance'],[missingRuns.longestRunDays<=rules.maximumMissingRunDays,'missing_diary_run_too_long']];
+ const sufficiency=[[coverage>=rules.minimumEligibleDiaryCoverage,'insufficient_complete_diary_coverage'],[weekdayCoverage>=rules.minimumWeekdayCoverage,'insufficient_weekday_coverage'],[weekendCoverage>=rules.minimumWeekendCoverage,'insufficient_weekend_coverage'],[coverageDifference<=rules.maximumWeekdayWeekendCoverageDifference,'weekday_weekend_coverage_imbalance'],[missingRuns.longestRunDaysAfterBridging<=rules.maximumMissingRunDays,'missing_diary_run_too_long']];
  for(const [ok,code] of sufficiency)if(!ok)result.reasonCodes.push(code);
  if(!eligible.length||!Number.isFinite(observedMean)||observedMean<=0)return refuse('no_usable_complete_diary_intake');
  if(result.reasonCodes.length)return result;
@@ -8064,7 +8085,9 @@ function renderAnalyticsMaintenanceTdee(start,end,profileData=analyticsCurrentPr
  // Plain-language rows: method names replace the internal D1/D2 labels.
  if(d1Counts)completeRows.push(`${d1Counts.completeDiaryDays} of ${d1Counts.calendarDays} days (${analyticsFormatNumber(d1Counts.completeDiaryDayPercent,1)}%)`);
  put("analyticsMaintenanceCompleteness",completeRows.length?completeRows.join(" · "):"—");
- put("analyticsMaintenanceCompletenessMeta",`${d1Counts?"Days you marked as fully logged in this range":"Unavailable"}${d2Counts?` · ${d2Name}: ${d2Counts.completeDiaryDays} of ${d2Counts.effectiveCalendarDays} days (${analyticsFormatNumber(d2Counts.completeDiaryDayPercent,1)}%)`:""}`);
+ const d1DiaryBridges=Number(d1Counts?.syntheticDiaryGapBridgeMarkers)||0,d2DiaryBridges=Number(d2Counts?.syntheticDiaryGapBridgeMarkers)||0;
+ const diaryBridgeMeta=[d1DiaryBridges?`${d1Name}: ${d1DiaryBridges} synthetic gap markers (eligibility only)`:"",d2DiaryBridges?`${d2Name}: ${d2DiaryBridges} synthetic gap markers (eligibility only)`:""].filter(Boolean).join(" · ");
+ put("analyticsMaintenanceCompletenessMeta",`${d1Counts?"Days you marked as fully logged in this range":"Unavailable"}${d2Counts?` · ${d2Name}: ${d2Counts.completeDiaryDays} of ${d2Counts.effectiveCalendarDays} days (${analyticsFormatNumber(d2Counts.completeDiaryDayPercent,1)}%)`:""}${diaryBridgeMeta?` · ${diaryBridgeMeta}; no diary entries or calories were added`:""}`);
  const coverageRows=[];
  if(d1Counts)coverageRows.push(`${d1Name} ${d1Counts.eligibleCompleteDays} of ${d1Counts.calendarDays} (${analyticsFormatNumber(d1Counts.eligibleDayPercent,1)}%)`);
  if(d2Counts)coverageRows.push(`${d2Name} ${d2Counts.eligibleCompleteDays} of ${d2Counts.effectiveCalendarDays} (${analyticsFormatNumber(d2Counts.eligibleDayPercent,1)}%)`);

@@ -41,7 +41,15 @@
     "generalWeightAnalyticsExcludeSyntheticEntries": true,
     "weightHistoryLabelsSyntheticEntries": true,
     "weightHistoryStatsCountActualOnly": true,
-    "isolatedBrowserStorageUnchanged": true
+    "isolatedBrowserStorageUnchanged": true,
+    "D1DiaryGapMarkersMinimumCount": true,
+    "D2DiaryGapMarkersMinimumCount": true,
+    "diaryGapMarkersOnlyOnWhollyUnobservedNoFoodDates": true,
+    "partialExcludedOrIntegrityBlockedDaysNeverBridged": true,
+    "diaryCompletenessAndCoverageUnchangedByMarkers": true,
+    "diaryCaloriesAndMissingDayScenariosUnchangedByMarkers": true,
+    "D1DiaryGapRunPassesAfterMarkers": true,
+    "D2DiaryGapRunPassesAfterMarkers": true
   },
   "counts": {
     "foodRows": 31959,
@@ -102,9 +110,15 @@
     },
     "actualWeightEntries": 1303,
     "syntheticInterpolatedWeightEntries": 55,
-    "totalWeightEntries": 1358
+    "totalWeightEntries": 1358,
+    "unobservedDiaryDaysInWeightCalibrationWindow": 373,
+    "longestUnobservedDiaryRunDaysBeforeMarkers": 117,
+    "D1SyntheticDiaryGapBridgeMarkers": 9,
+    "D1LongestUnobservedRunAfterMarkersDays": 14,
+    "D2SyntheticDiaryGapBridgeMarkers": 26,
+    "D2LongestUnobservedRunAfterMarkersDays": 7
   },
-  "version": "2.18.42",
+  "version": "2.18.43",
   "historicalSeedFile": "initial-data.json.gz",
   "historicalSeedCompression": "gzip",
   "historicalSeedUncompressedBytes": 36192907,
@@ -120,5 +134,62 @@
     "maximumGapAfterInterpolationDays": 14,
     "syntheticPointsUsedForModelEstimation": false,
     "syntheticPointsUsedOnlyForGapCoverageEligibility": true
+  },
+  "syntheticDiaryGapBridging": {
+    "method": "For each uninterrupted run of wholly unobserved dates with no food rows, deterministically add virtual marker dates at the minimum count required to ensure no remaining unmarked run exceeds the estimator threshold. Markers are derived at calculation time, not persisted as diary entries.",
+    "markerDatesDoNotBecomeComplete": true,
+    "foodOrCalorieEntriesAdded": 0,
+    "eligibleDiaryCoverageChanged": false,
+    "D1": {
+      "maximumAllowedUnobservedRunDays": 14,
+      "markersAdded": 9,
+      "longestRunBeforeDays": 117,
+      "longestRunAfterDays": 14,
+      "dates": [
+        "2017-08-21",
+        "2017-09-05",
+        "2017-09-20",
+        "2017-10-05",
+        "2017-10-20",
+        "2017-11-04",
+        "2017-11-19",
+        "2026-02-14",
+        "2026-03-30"
+      ]
+    },
+    "D2": {
+      "maximumAllowedUnobservedRunDays": 7,
+      "markersAdded": 26,
+      "longestRunBeforeDays": 117,
+      "longestRunAfterDays": 7,
+      "dates": [
+        "2017-08-14",
+        "2017-08-22",
+        "2017-08-30",
+        "2017-09-07",
+        "2017-09-15",
+        "2017-09-23",
+        "2017-10-01",
+        "2017-10-09",
+        "2017-10-17",
+        "2017-10-25",
+        "2017-11-02",
+        "2017-11-10",
+        "2017-11-18",
+        "2017-11-26",
+        "2018-07-09",
+        "2018-07-20",
+        "2024-04-06",
+        "2026-02-07",
+        "2026-02-15",
+        "2026-02-23",
+        "2026-03-23",
+        "2026-03-31",
+        "2026-04-11",
+        "2026-05-13",
+        "2026-07-13",
+        "2026-08-04"
+      ]
+    }
   }
 }
