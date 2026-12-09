@@ -1,11 +1,11 @@
 {
-  "version": "2.18.41",
+  "version": "2.18.42",
   "workerVersion": "disabled-isolated",
-  "releasedAt": "2026-12-10T00:15:00Z",
-  "indexSha256": "7be62d698bb1f05ed6e2abc1b887bc8cfcbb224192487bba53f776ddb9e34324",
-  "appJsSha256": "1a5b3305f1c3822e73439afccc93a5a705d2dbe70d5b2f10ee0db6e1d389963b",
-  "seedDataSha256": "2122fd02a438335f98954a19ecfb3e9df855928342e5d64b52cf1577784bb267",
-  "swSha256": "dbc8cecab3837352806ff4361405665c7d056d728568b2e684d1b5da192d43f8",
+  "releasedAt": "2026-12-10T01:00:00Z",
+  "indexSha256": "9b88327d86ecb3ac42febb7173346d647131dd5b581d93942c85ec2dccafd9f2",
+  "appJsSha256": "feb988af0664faeb4b24646f1743a29993711896d79614bf0161a8ba3f286bb4",
+  "seedDataSha256": "b3bd1ab4ddc5c9852893fb27532c8c94a4c3bcc7d8852b9c7efb3602edd787cd",
+  "swSha256": "05eb5190adb9e52201634f4fdd162869cf595516831f6d969d9f083f48471c50",
   "appleTouchIconSha256": "cd21c0324d3572b0e6822ff62cfd281fed38b239ef02ae9be2e0362a93276faa",
   "faviconSha256": "7efcd2c68430d937be196841698959cf42bccfe1f050846492b44a16d32cba15"
 }

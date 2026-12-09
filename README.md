@@ -1,12 +1,14 @@
 # MacroTrack — Isolated Historical Copy
 
-This package runs the original MacroTrack **2.18.41** client application with an independent, preloaded historical dataset. It preserves the app's original interface, client-side statistical calculations, analytics, charts, energy-balance models, weight tools, and diary workflows. It is not a redesigned dashboard or a clone of the UI.
+This package runs the original MacroTrack **2.18.42** client application with an independent, preloaded historical dataset. It preserves the app's original interface, client-side statistical calculations, analytics, charts, energy-balance models, weight tools, and diary workflows. It is not a redesigned dashboard or a clone of the UI.
 
 ## Data loaded
 
 - **31,959 diary entries** from `Data for D1 and D2 Expanded.csv`, across **3,245 dates** (2016-12-31 to 2026-11-27).
 - **747 Quick Add-named entries are retained**, along with every other food row in the expanded CSV.
-- **1,303 weight records** from the `Weight (lbs)` column only in `Data for D1 and D2 Fixed.csv`. Weight values are stored/displayed in pounds. No nutrient column from the fixed file is imported.
+- **1,303 actual weight records** from the `Weight (lbs)` column only in `Data for D1 and D2 Fixed.csv`. Weight values are stored/displayed in pounds. No nutrient column from the fixed file is imported.
+- **55 synthetic interpolated weight points** are added at the minimum count needed to split every actual-measurement gap into intervals of 14 days or less. They are marked as synthetic, displayed separately from actual weigh-ins, and are not treated as actual observations. The original 1,303 measurements are unchanged.
+- D1/D2 use synthetic points only for the 14-day gap-coverage eligibility check. All model fitting, trend estimates, train/holdout checks, bootstrap resampling, sample counts and uncertainty intervals use actual weigh-ins only. Interpolation does not create new empirical evidence or improve the uncertainty of the underlying measurements.
 - **3,245 dates marked Complete**, matching the distinct dates in the expanded CSV.
 - No saved-food templates or recently logged food catalog entries are prepopulated. Automatic Recent Foods updates are disabled in this isolated copy, so diary-only entries remain diary-only.
 
@@ -37,11 +39,11 @@ Open `http://localhost:8000/`. Do not open `index.html` directly as a `file://` 
 1. Create a new GitHub repository (preferably **private** because the imported history includes personal nutrition and weight data).
 2. Extract this ZIP and upload the contents of this folder to the repository root. `index.html`, `app.js`, and `initial-data.json.gz` must all remain together at the root.
 3. In repository Settings → Pages, select **Deploy from a branch**, choose `main`, and choose `/(root)`.
-4. Open the published Pages URL. The app initializes the data into its dedicated IndexedDB store on the first visit.
+4. Open the published Pages URL. A fresh install initializes the full dataset in its dedicated IndexedDB store. When updating the prior 2.18.41 isolated app, the new version adds only missing synthetic bridge weights and preserves existing diary entries, settings, and actual weigh-ins. Do not clear the site data during this update.
 
 ## Reset the isolated copy
 
-To return to the original imported starting dataset, remove the IndexedDB database named `MacroTrack-Isolated-Historical-20261209-v1` for the Pages site origin and reload. This does not affect the original MacroTrack app's localStorage data.
+To return to the original imported starting dataset (including the 55 clearly labeled synthetic bridge points), remove the IndexedDB database named `MacroTrack-Isolated-Historical-20261209-v1` for the Pages site origin and reload. This does not affect the original MacroTrack app's localStorage data.
 
 
 ### GitHub Pages upload note

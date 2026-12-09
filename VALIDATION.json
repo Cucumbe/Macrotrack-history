@@ -26,7 +26,22 @@
     "separateIndexedDbName": true,
     "sharedWorkspaceDisabled": true,
     "cloudWorkerDisabled": true,
-    "workerDeploymentFilesRemoved": true
+    "workerDeploymentFilesRemoved": true,
+    "minimumSyntheticEntryCount": true,
+    "allActualWeightEntriesUnchanged": true,
+    "allSyntheticWeightsTagged": true,
+    "allSyntheticDatesBetweenActualMeasurements": true,
+    "noDateCollisions": true,
+    "allAdjacentWeightGapsAtMost14Days": true,
+    "syntheticWeightsStoredInPounds": true,
+    "D1UsesActualWeightsForTrendAndBootstrap": true,
+    "D1UsesSyntheticWeightsOnlyForGapCoverage": true,
+    "D2UsesActualWeightsForFitAndBootstrap": true,
+    "D2UsesSyntheticWeightsOnlyForGapCoverage": true,
+    "generalWeightAnalyticsExcludeSyntheticEntries": true,
+    "weightHistoryLabelsSyntheticEntries": true,
+    "weightHistoryStatsCountActualOnly": true,
+    "isolatedBrowserStorageUnchanged": true
   },
   "counts": {
     "foodRows": 31959,
@@ -84,13 +99,26 @@
       "potassium_mg": 9114,
       "vitamin_a_pct_daily_value": 11568,
       "vitamin_c_pct_daily_value": 13077
-    }
+    },
+    "actualWeightEntries": 1303,
+    "syntheticInterpolatedWeightEntries": 55,
+    "totalWeightEntries": 1358
   },
-  "version": "2.18.41",
+  "version": "2.18.42",
   "historicalSeedFile": "initial-data.json.gz",
   "historicalSeedCompression": "gzip",
-  "historicalSeedUncompressedBytes": 36164792,
-  "historicalSeedCompressedBytes": 2629049,
-  "historicalSeedSha256": "2122fd02a438335f98954a19ecfb3e9df855928342e5d64b52cf1577784bb267",
-  "githubWebUploadLimitTarget": "under 25 MB per file"
+  "historicalSeedUncompressedBytes": 36192907,
+  "historicalSeedCompressedBytes": 2631693,
+  "historicalSeedSha256": "b3bd1ab4ddc5c9852893fb27532c8c94a4c3bcc7d8852b9c7efb3602edd787cd",
+  "githubWebUploadLimitTarget": "under 25 MB per file",
+  "weightGapInterpolation": {
+    "method": "linear interpolation by calendar day between adjacent actual weigh-ins",
+    "maximumAllowedGapDays": 14,
+    "syntheticEntriesAdded": 55,
+    "actualMeasurementsPreserved": 1303,
+    "maximumActualGapDays": 205,
+    "maximumGapAfterInterpolationDays": 14,
+    "syntheticPointsUsedForModelEstimation": false,
+    "syntheticPointsUsedOnlyForGapCoverageEligibility": true
+  }
 }

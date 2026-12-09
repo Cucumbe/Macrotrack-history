@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- APP_VERSION = "2.18.41"; isolated historical copy -->
+<!-- APP_VERSION = "2.18.42"; isolated historical copy -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -57,7 +57,7 @@
       request.onsuccess=()=>resolve(request.result||[]);request.onerror=()=>reject(request.error);
     });
     for(const row of existing) if(row&&typeof row.key==="string"&&typeof row.value==="string") values.set(row.key,row.value);
-    if(values.get(SEED_VERSION_KEY)!=="1"){
+    if(values.get(SEED_VERSION_KEY)!=="2"){
       const response=await fetch("./initial-data.json.gz",{cache:"no-store"});
       if(!response.ok) throw new Error("Historical seed data could not be loaded (HTTP "+response.status+").");
       if(typeof DecompressionStream!=="function") throw new Error("This browser does not support gzip decompression. Please use an up-to-date Safari or Chrome.");
@@ -66,8 +66,34 @@
       const seed=await decompressed.json();
       if(seed?.format!=="MacroTrack-isolated-seed"||seed?.schemaVersion!==1||!seed.storage||!Array.isArray(JSON.parse(seed.storage["macrotrack_food_v1"]||"null")))
         throw new Error("The imported historical data package failed its integrity check.");
-      for(const [key,value] of Object.entries(seed.storage)) values.set(key,String(value));
-      await transact("readwrite",store=>{ for(const [key,value] of Object.entries(seed.storage)) store.put({key,value:String(value)}); });
+      const existingSeedVersion=values.get(SEED_VERSION_KEY);
+      const weightKey="macrotrack_weight_entries_v1";
+      if(existingSeedVersion==="1"){
+        // Upgrade an existing isolated installation additively: preserve the user's
+        // diary, settings and actual weigh-ins; append only missing synthetic bridge dates.
+        const existingRaw=values.get(weightKey)||"[]",seedRaw=seed.storage[weightKey]||"[]";
+        let existingWeights,seedWeights;
+        try{existingWeights=JSON.parse(existingRaw);seedWeights=JSON.parse(seedRaw)}catch{throw new Error("Existing or updated weight data could not be read safely.")}
+        if(!Array.isArray(existingWeights)||!Array.isArray(seedWeights))throw new Error("Weight data has an invalid format.");
+        const occupiedDates=new Set(existingWeights.map(row=>row?.date).filter(Boolean));
+        const existingIds=new Set(existingWeights.map(row=>row?.id).filter(Boolean));
+        const additions=seedWeights.filter(row=>row?.isSynthetic===true&&row?.syntheticType==="linear_interpolation"&&row?.date&&!occupiedDates.has(row.date)&&(!row.id||!existingIds.has(row.id)));
+        const merged=[...existingWeights,...additions].sort((a,b)=>String(a.date||"").localeCompare(String(b.date||"")));
+        values.set(weightKey,JSON.stringify(merged));
+        values.set(SEED_VERSION_KEY,"2");
+        await transact("readwrite",store=>{store.put({key:weightKey,value:JSON.stringify(merged)});store.put({key:SEED_VERSION_KEY,value:"2"});});
+      }else{
+        // Fresh installs receive the full seed. Any already-existing user setting wins.
+        const writes=[];
+        for(const [key,value] of Object.entries(seed.storage)){
+          if(!values.has(key)){values.set(key,String(value));writes.push({key,value:String(value)});}
+        }
+        if(!values.has(SEED_VERSION_KEY)){values.set(SEED_VERSION_KEY,"2");writes.push({key:SEED_VERSION_KEY,value:"2"});}
+        else if(values.get(SEED_VERSION_KEY)!=="2"){
+          values.set(SEED_VERSION_KEY,"2");writes.push({key:SEED_VERSION_KEY,value:"2"});
+        }
+        if(writes.length)await transact("readwrite",store=>{for(const row of writes)store.put(row);});
+      }
     }
     return true;
   })();

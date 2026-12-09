@@ -5445,7 +5445,7 @@ function renderNutritionDetails(){
 }
 
 // ---------------- PRIVATE TROUBLESHOOTING LOG ----------------
-const DIAG_KEY="macrotrack_diagnostics_v1",APP_VERSION="2.18.40";
+const DIAG_KEY="macrotrack_diagnostics_v1",APP_VERSION="2.18.42";
 // App, service worker and Cloudflare Worker ship under one MacroTrack release version.
 // Render locally: the footer must not make a network request just to display the version.
 const appVersionFooter=document.getElementById("appVersionFooter");
@@ -6208,12 +6208,12 @@ function saveWeightEntry(){
 function editWeightEntry(id){const e=weightEntries.find(x=>x.id===id);if(!e)return;editingWeightId=e.id;document.getElementById("weightDate").value=e.date;const unit=e.unitAtEntry||"lb";document.getElementById("weightEntryUnit").value=unit;document.getElementById("weightValue").value=e.valueAtEntry??kgToWeight(e.kg,unit).toFixed(1);document.getElementById("weightNote").value=e.note||"";document.getElementById("weightFormTitle").textContent="Edit weight";document.getElementById("saveWeightButton").textContent="Save changes";document.getElementById("weightValue").focus();renderWeightChart()}
 function deleteWeightEntry(id){if(!confirm("Delete this weight entry?"))return;weightEntries=weightEntries.filter(x=>x.id!==id);persist();renderWeightScreen();showToast("Weight entry deleted.")}
 function renderWeightScreen(){
- const profileData=analyticsCurrentProfileData(),list=[...profileData.weightEntries].sort((a,b)=>a.date.localeCompare(b.date));
+ const profileData=analyticsCurrentProfileData(),list=[...profileData.weightEntries].sort((a,b)=>a.date.localeCompare(b.date)),actualList=list.filter(entry=>!analyticsIsSyntheticWeightEntry(entry)),syntheticList=list.filter(analyticsIsSyntheticWeightEntry);
  const stats=document.getElementById("weightStats"),unit=document.getElementById("weightChartUnit").value;
- if(!list.length){stats.innerHTML='<div class="tracking-stat"><div class="label">Entries</div><div class="value">0</div></div><div class="tracking-stat"><div class="label">Latest</div><div class="value">—</div></div><div class="tracking-stat"><div class="label">Change</div><div class="value">—</div></div>'}
- else{const first=list[0],last=list[list.length-1],change=kgToWeight(last.kg-first.kg,unit),roundedChange=Number(change.toFixed(1)),sign=roundedChange>0?"+":"",visibleChange=roundedChange===0?0:change;stats.innerHTML=`<div class="tracking-stat"><div class="label">Entries</div><div class="value">${list.length}</div></div><div class="tracking-stat"><div class="label">Latest</div><div class="value">${formatWeightDisplay(kgToWeight(last.kg,unit))} ${weightUnitLabel(unit)}</div></div><div class="tracking-stat"><div class="label">Change</div><div class="value">${sign}${formatWeightDisplay(visibleChange)} ${weightUnitLabel(unit)}</div></div>`}
- document.getElementById("weightEntryCount").textContent=list.length+(list.length===1?" entry":" entries");
- document.getElementById("weightHistory").innerHTML=list.length?list.slice().reverse().map(e=>`<div class="tracking-history-row"><div class="min-w-0"><div class="font-semibold">${new Date(e.date+"T12:00:00").toLocaleDateString(undefined,{month:"short",day:"numeric",year:"numeric"})} · ${formatWeightDisplay(kgToWeight(e.kg,unit))} ${weightUnitLabel(unit)}</div>${e.note?`<div class="text-xs muted mt-1">${escapeHTML(e.note)}</div>`:""}</div><div class="tracking-history-actions"><button onclick="editWeightEntry('${escapeHTML(e.id)}')">Edit</button><button onclick="deleteWeightEntry('${escapeHTML(e.id)}')" class="text-red-300">Delete</button></div></div>`).join(""):'<div class="text-center muted py-5">No weight entries yet.</div>';
+ if(!actualList.length){stats.innerHTML='<div class="tracking-stat"><div class="label">Actual weigh-ins</div><div class="value">0</div></div><div class="tracking-stat"><div class="label">Latest</div><div class="value">—</div></div><div class="tracking-stat"><div class="label">Interpolated</div><div class="value">'+syntheticList.length+'</div></div>'}
+ else{const first=actualList[0],last=actualList[actualList.length-1],change=kgToWeight(last.kg-first.kg,unit),roundedChange=Number(change.toFixed(1)),sign=roundedChange>0?"+":"",visibleChange=roundedChange===0?0:change;stats.innerHTML=`<div class="tracking-stat"><div class="label">Actual weigh-ins</div><div class="value">${actualList.length}</div></div><div class="tracking-stat"><div class="label">Latest actual</div><div class="value">${formatWeightDisplay(kgToWeight(last.kg,unit))} ${weightUnitLabel(unit)}</div></div><div class="tracking-stat"><div class="label">Interpolated</div><div class="value">${syntheticList.length}</div></div>`}
+ document.getElementById("weightEntryCount").textContent=`${actualList.length} actual · ${syntheticList.length} synthetic interpolations`;
+ document.getElementById("weightHistory").innerHTML=list.length?list.slice().reverse().map(e=>{const synthetic=analyticsIsSyntheticWeightEntry(e);return `<div class="tracking-history-row"><div class="min-w-0"><div class="font-semibold">${new Date(e.date+"T12:00:00").toLocaleDateString(undefined,{month:"short",day:"numeric",year:"numeric"})} · ${formatWeightDisplay(kgToWeight(e.kg,unit))} ${weightUnitLabel(unit)}${synthetic?' · Synthetic (not measured)':''}</div>${e.note?`<div class="text-xs muted mt-1">${escapeHTML(e.note)}</div>`:""}</div><div class="tracking-history-actions">${synthetic?'':`<button onclick="editWeightEntry('${escapeHTML(e.id)}')">Edit</button>`}<button onclick="deleteWeightEntry('${escapeHTML(e.id)}')" class="text-red-300">Delete</button></div></div>`}).join(""):'<div class="text-center muted py-5">No weight entries yet.</div>';
  if(!document.getElementById("analyticsScreen")?.classList.contains("hidden")&&analyticsActiveTab==="weight")renderAnalyticsScreen();
 }
 function renderWeightChart(){renderWeightScreen()}
@@ -6270,7 +6270,7 @@ function getCycleEstimateForDate(date,model=getCycleEstimateModel()){
 const CYCLE_PHASES=[{name:"Menstrual",color:"#d95783"},{name:"Follicular",color:"#21b981"},{name:"Ovulatory window",color:"#3b82f6"},{name:"Luteal",color:"#d6a32b"}];
 function trackingYScale(values,unit){const min=Math.min(...values),max=Math.max(...values),pad=Math.max((max-min)*.18,unit==="lb"?1:.5),lo=Math.floor((min-pad)*2)/2,hi=Math.ceil((max+pad)*2)/2||lo+1;return {lo,hi}}
 function renderWeightCycleAnalysis(){
- const host=document.getElementById("weightChart");if(!host)return;const profileData=analyticsCurrentProfileData(),entries=[...profileData.weightEntries].sort((a,b)=>a.date.localeCompare(b.date)),unit=document.getElementById("weightChartUnit").value,model=getCycleEstimateModel(profileData);
+ const host=document.getElementById("weightChart");if(!host)return;const profileData=analyticsCurrentProfileData(),entries=profileData.weightEntries.filter(entry=>!analyticsIsSyntheticWeightEntry(entry)).sort((a,b)=>a.date.localeCompare(b.date)),unit=document.getElementById("weightChartUnit").value,model=getCycleEstimateModel(profileData);
  const ids={timeline:"weightViewTimeline",cycleDay:"weightViewCycleDay",phase:"weightViewPhase"};document.querySelectorAll(".tracking-view-tab").forEach(btn=>{const active=btn.id===ids[weightCycleView];btn.classList.toggle("active",active);btn.setAttribute("aria-selected",active?"true":"false")});
  document.getElementById("cycleEstimateMeta").textContent=cycleEstimateSummary(model);const legend=document.getElementById("weightCycleLegend");if(legend)legend.innerHTML="";
  if(weightCycleView==="timeline")renderWeightCycleTimeline(host,entries,unit,model,legend);else if(weightCycleView==="cycleDay")renderWeightByCycleDay(host,entries,unit,model,legend);else renderWeightByPhase(host,entries,unit,model,legend);
@@ -6559,7 +6559,8 @@ function estimateStableWeightMaintenance(profileData,startDate,endDate){
   'The estimate is the average recorded intake on explicitly Complete, eligible diary days during a period judged practically weight-stable. It is not a direct measurement of metabolic expenditure.',
   'Systematic dietary under-reporting or over-reporting and differences between logged and unlogged days are not corrected or identifiable from these records alone. Diary completeness does not establish intake accuracy.',
   'Unconfirmed and Partial days are never imputed as zero. Explicitly excluded days remain excluded. Soft review flags do not automatically remove otherwise eligible days.',
-  'The ±3% weight-change equivalence margin is an engineering interpretation informed by a published long-term weight-maintenance proposal; it is not a universal clinical standard.'
+  'The ±3% weight-change equivalence margin is an engineering interpretation informed by a published long-term weight-maintenance proposal; it is not a universal clinical standard.',
+  'Synthetic linearly interpolated weight records are used only to bridge the 14-day data-gap eligibility check. They are excluded from the weight trend fit, bootstrap, measurement count and uncertainty interval; they add no independent empirical evidence.'
 ]};
  if(!calendarDays){result.reasonCodes.push('valid_explicit_observation_dates_required');return result;}
  if(endDate>today()){result.reasonCodes.push('observation_period_cannot_end_in_future');return result;}
@@ -6588,17 +6589,19 @@ function estimateStableWeightMaintenance(profileData,startDate,endDate){
  const invalidWeightDateRecords=weightsForProfile.filter(entry=>!validIsoDate(entry?.date)).length;
  const validWeightRows=weightsForProfile.filter(entry=>validIsoDate(entry?.date)&&entry.date>=startDate&&entry.date<=endDate&&entry?.kg!==null&&entry?.kg!==undefined&&entry?.kg!==''&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0);
  const invalidWeightRecords=weightsForProfile.filter(entry=>validIsoDate(entry?.date)&&entry.date>=startDate&&entry.date<=endDate&&!((entry?.kg!==null&&entry?.kg!==undefined&&entry?.kg!==''&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0))).length;
- const weightObservations=analyticsUniqueWeightMeasurements(validWeightRows),weightSpan=weightObservations.length>=2?dayDifference(weightObservations[0].date,weightObservations[weightObservations.length-1].date):0;
- const weightGaps=weightObservations.slice(1).map((point,index)=>dayDifference(weightObservations[index].date,point.date)),maximumWeightGap=weightGaps.length?Math.max(...weightGaps):null;
+ const actualWeightRows=validWeightRows.filter(entry=>!analyticsIsSyntheticWeightEntry(entry)),syntheticWeightRows=validWeightRows.filter(analyticsIsSyntheticWeightEntry);
+ const weightObservations=analyticsUniqueWeightMeasurements(actualWeightRows),gapCoverageObservations=analyticsUniqueWeightMeasurements(validWeightRows,{includeSynthetic:true}),weightSpan=weightObservations.length>=2?dayDifference(weightObservations[0].date,weightObservations[weightObservations.length-1].date):0;
+ const weightGaps=gapCoverageObservations.slice(1).map((point,index)=>dayDifference(gapCoverageObservations[index].date,point.date)),maximumWeightGap=weightGaps.length?Math.max(...weightGaps):null,actualWeightGaps=weightObservations.slice(1).map((point,index)=>dayDifference(weightObservations[index].date,point.date)),maximumObservedWeightGap=actualWeightGaps.length?Math.max(...actualWeightGaps):null;
  const weightTrend=weightObservations.length>=2?maintenanceTheilSenBootstrapInterval(weightObservations,startDate,profileId,endDate):{available:false,reason:'not_enough_weight_measurements'};
  const margin=MAINTENANCE_D1_RULES.weightEquivalenceMarginPercent;
  if(weightTrend.available){
   let stability='inconclusive';
   if(weightTrend.lowerChangePercent>-margin&&weightTrend.upperChangePercent<margin)stability='stable';
   else if(weightTrend.lowerChangePercent>=margin||weightTrend.upperChangePercent<=-margin)stability='not_stable';
-  result.weightTrend={slopeKgPerDay:weightTrend.slopeKgPerDay,estimatedChangeKg:weightTrend.changeKg,estimatedChangePercent:weightTrend.changePercent,lower95ChangePercent:weightTrend.lowerChangePercent,upper95ChangePercent:weightTrend.upperChangePercent,equivalenceMarginPercent:margin,stability,measurementDays:weightObservations.length,rawMeasurementRecords:validWeightRows.length,collapsedSameDayRecords:validWeightRows.length-weightObservations.length,observationSpanDays:weightSpan,maximumMeasurementGapDays:maximumWeightGap,lagOneResidualCorrelation:weightTrend.rhoLag1,lagOneCorrelationUpper95:weightTrend.rhoUpper,bootstrapReplicates:weightTrend.bootstrapReplicates,bootstrapBlockLengthMeasurements:weightTrend.bootstrapBlockLength,intervalInflation:weightTrend.intervalInflation};
- }else result.weightTrend={stability:'inconclusive',measurementDays:weightObservations.length,rawMeasurementRecords:validWeightRows.length,collapsedSameDayRecords:validWeightRows.length-weightObservations.length,observationSpanDays:weightSpan,maximumMeasurementGapDays:maximumWeightGap,uncertaintyAvailable:false,reason:weightTrend.reason};
- result.counts={...diaryCounts,weightMeasurementDays:weightObservations.length,rawWeightRecords:validWeightRows.length,invalidWeightRecords,invalidWeightDateRecords,weightObservationSpanDays:weightSpan,maximumWeightMeasurementGapDays:maximumWeightGap};
+  result.weightTrend={slopeKgPerDay:weightTrend.slopeKgPerDay,estimatedChangeKg:weightTrend.changeKg,estimatedChangePercent:weightTrend.changePercent,lower95ChangePercent:weightTrend.lowerChangePercent,upper95ChangePercent:weightTrend.upperChangePercent,equivalenceMarginPercent:margin,stability,measurementDays:weightObservations.length,rawMeasurementRecords:actualWeightRows.length,collapsedSameDayRecords:actualWeightRows.length-weightObservations.length,observationSpanDays:weightSpan,maximumMeasurementGapDays:maximumObservedWeightGap,maximumGapAfterInterpolationDays:maximumWeightGap,syntheticBridgeEntries:syntheticWeightRows.length,lagOneResidualCorrelation:weightTrend.rhoLag1,lagOneCorrelationUpper95:weightTrend.rhoUpper,bootstrapReplicates:weightTrend.bootstrapReplicates,bootstrapBlockLengthMeasurements:weightTrend.bootstrapBlockLength,intervalInflation:weightTrend.intervalInflation};
+ }else result.weightTrend={stability:'inconclusive',measurementDays:weightObservations.length,rawMeasurementRecords:actualWeightRows.length,collapsedSameDayRecords:actualWeightRows.length-weightObservations.length,observationSpanDays:weightSpan,maximumMeasurementGapDays:maximumObservedWeightGap,maximumGapAfterInterpolationDays:maximumWeightGap,syntheticBridgeEntries:syntheticWeightRows.length,uncertaintyAvailable:false,reason:weightTrend.reason};
+ result.counts={...diaryCounts,weightMeasurementDays:weightObservations.length,rawWeightRecords:actualWeightRows.length,syntheticWeightBridgeEntries:syntheticWeightRows.length,invalidWeightRecords,invalidWeightDateRecords,weightObservationSpanDays:weightSpan,maximumWeightMeasurementGapDays:maximumWeightGap,maximumObservedWeightGapDays:maximumObservedWeightGap};
+ result.weightGapCoverage={maximumObservedGapDays:maximumObservedWeightGap,maximumGapAfterInterpolationDays:maximumWeightGap,maximumAllowedGapDays:MAINTENANCE_D1_RULES.maximumWeightMeasurementGapDays,syntheticEntriesUsed:syntheticWeightRows.length,syntheticValuesUsedForEstimation:false};
  const required=[
   [calendarDays>=MAINTENANCE_D1_RULES.minimumCalendarDays,'observation_period_too_short'],
   [eligible.length>=Math.ceil(calendarDays*MAINTENANCE_D1_RULES.minimumEligibleDiaryCoverage),'insufficient_complete_diary_days'],
@@ -6633,7 +6636,7 @@ function estimateStableWeightMaintenance(profileData,startDate,endDate){
   result.readinessState=weightTrend.available&&result.weightTrend.stability==='not_stable'?'not_stable':'insufficient';
   result.confidenceState='not_estimated';
  }
- result.weightUncertaintyMethod='Theil–Sen period slope with deterministic circular moving-block residual bootstrap (3-measurement blocks, 399 replicates), simulation-calibrated interval expansion; raw observations remain unchanged';
+ result.weightUncertaintyMethod='Theil–Sen period slope with deterministic circular moving-block residual bootstrap (3-measurement blocks, 399 replicates), simulation-calibrated interval expansion; only actual weigh-ins are used. Synthetic interpolations bridge the gap-coverage check only and do not enter the fit or interval.';
  result.observationDates={start:startDate,end:endDate};
  return result;
 }
@@ -6818,7 +6821,8 @@ function calibrateDynamicTDEE(profileData,modelInputs,startDate,endDate,options=
   'Daily sodium deviations are held at zero and carbohydrate energy fraction at the configured Phase C baseline because the existing food records do not distinguish absent nutrient detail from an entered zero. Transient water variation is handled as correlated robust weight-observation residuals.',
   'Recorded zero-intake days are passed to the Hall model unchanged. This establishes mathematical/numerical handling for the tested horizon, not clinical validation for prolonged fasting. Longer zero-intake sequences may stop when a physiological compartment reaches a non-admissible boundary; no intake floor or clipping is applied.',
   'No activity-change parameter, reporting-bias parameter, or body-composition parameter is fitted. Changes in activity, reporting accuracy and model misspecification can produce similar weight trajectories.',
-  'The reported baseline expenditure is conditional on the single-PAL Hall model and the fixed physiological inputs. It is not a direct measurement of actual TDEE.'
+  'The reported baseline expenditure is conditional on the single-PAL Hall model and the fixed physiological inputs. It is not a direct measurement of actual TDEE.',
+  'Synthetic linearly interpolated weight records are used only to bridge the 14-day data-gap eligibility check. They are excluded from PAL fitting, training/holdout splits, residual diagnostics, bootstrap and uncertainty intervals; they add no independent empirical evidence.'
  ],caveats:[
   'Diary completeness is not diary accuracy. Systematic under-reporting or over-reporting is not identifiable separately from baseline expenditure using diary intake and scale weight alone.',
   'Unobserved activity changes are not measured by the current workout records. A single constant PAL cannot reconstruct activity changes; held-out prediction and residual-drift checks can reject some but not all such cases.',
@@ -6826,7 +6830,8 @@ function calibrateDynamicTDEE(profileData,modelInputs,startDate,endDate,options=
   'Sodium and carbohydrate changes can move scale weight through fluid compartments in the Hall model, but the existing diary fields do not reliably indicate whether nutrient zeros mean absent data. Their daily variation is therefore not inferred.',
   'The Hall equations can numerically represent isolated and repeated zero-intake inputs over tested finite horizons, but this is not evidence that the model is clinically validated as a prolonged-fasting estimator. When tissue compartments become non-admissible, simulation is refused without clipping.',
   'The model response to sustained energy imbalance is slow; Hall et al. report a roughly one-year half-time for the adult body-weight response. Short records cannot reliably identify baseline expenditure.',
-  'An uncertainty interval captures the fitted parameter uncertainty under this model and residual process. It does not include systematic reporting bias, unobserved activity changes, or all physiological model uncertainty.'
+  'An uncertainty interval captures the fitted parameter uncertainty under this model and residual process. It does not include systematic reporting bias, unobserved activity changes, or all physiological model uncertainty.',
+  'Synthetic linearly interpolated weight records are used only to bridge the 14-day data-gap eligibility check. They are excluded from PAL fitting, training/holdout splits, residual diagnostics, bootstrap and uncertainty intervals; they add no independent empirical evidence.'
  ]};
  const refuse=code=>{if(!result.reasonCodes.includes(code))result.reasonCodes.push(code);return result};
  if(!calendarDays||calendarDays>3650)return refuse('valid_observation_period_of_365_to_3650_days_required');
@@ -6835,9 +6840,10 @@ function calibrateDynamicTDEE(profileData,modelInputs,startDate,endDate,options=
  const inputErrors=energyModelInputValidationErrors(modelInputs);if(inputErrors.length)return refuse('invalid_or_incomplete_phase_c_inputs');
  const modelMissing=energyModelDynamicCalibrationInputsMissing(config);if(modelMissing.length)return refuse('missing_phase_c_physiological_inputs');
  const eventsByDate=maintenanceLatestEvents(events),globalIntegrity=getLoggingGlobalIntegrityIssues(foods),validWeights=weights.filter(row=>validIsoDate(row?.date)&&row.date>=startDate&&row.date<=endDate&&row?.kg!==null&&row?.kg!==undefined&&row?.kg!==''&&Number.isFinite(Number(row.kg))&&Number(row.kg)>0),invalidWeightRows=weights.filter(row=>validIsoDate(row?.date)&&row.date>=startDate&&row.date<=endDate&&!((row?.kg!==null&&row?.kg!==undefined&&row?.kg!==''&&Number.isFinite(Number(row.kg))&&Number(row.kg)>0))).length,invalidWeightDateRows=weights.filter(row=>!validIsoDate(row?.date)).length;
- const weightObservations=analyticsUniqueWeightMeasurements(validWeights),weightSpan=weightObservations.length>1?dayDifference(weightObservations[0].date,weightObservations[weightObservations.length-1].date):0,weightGaps=weightObservations.slice(1).map((point,index)=>dayDifference(weightObservations[index].date,point.date)),maximumWeightGap=weightGaps.length?Math.max(...weightGaps):null;
+ const actualWeightRows=validWeights.filter(row=>!analyticsIsSyntheticWeightEntry(row)),syntheticWeightRows=validWeights.filter(analyticsIsSyntheticWeightEntry),weightObservations=analyticsUniqueWeightMeasurements(actualWeightRows),gapCoverageObservations=analyticsUniqueWeightMeasurements(validWeights,{includeSynthetic:true}),weightSpan=weightObservations.length>1?dayDifference(weightObservations[0].date,weightObservations[weightObservations.length-1].date):0,weightGaps=gapCoverageObservations.slice(1).map((point,index)=>dayDifference(gapCoverageObservations[index].date,point.date)),maximumWeightGap=weightGaps.length?Math.max(...weightGaps):null,actualWeightGaps=weightObservations.slice(1).map((point,index)=>dayDifference(weightObservations[index].date,point.date)),maximumObservedWeightGap=actualWeightGaps.length?Math.max(...actualWeightGaps):null;
  result.observedWeightTrajectory=weightObservations.map(point=>({date:point.date,observedWeightKg:point.kg,sourceMeasurementCount:point.sourceCount}));
- result.counts={calendarDays,weightMeasurementDays:weightObservations.length,rawWeightRecords:validWeights.length,collapsedSameDayWeightRecords:validWeights.length-weightObservations.length,weightObservationSpanDays:weightSpan,maximumWeightGapDays:maximumWeightGap,invalidWeightRows,weightRowsWithInvalidDates:invalidWeightDateRows,globalFoodIntegrityIssues:globalIntegrity.total};
+ result.counts={calendarDays,weightMeasurementDays:weightObservations.length,rawWeightRecords:actualWeightRows.length,syntheticWeightBridgeEntries:syntheticWeightRows.length,collapsedSameDayWeightRecords:actualWeightRows.length-weightObservations.length,weightObservationSpanDays:weightSpan,maximumWeightGapDays:maximumWeightGap,maximumObservedWeightGapDays:maximumObservedWeightGap,invalidWeightRows,weightRowsWithInvalidDates:invalidWeightDateRows,globalFoodIntegrityIssues:globalIntegrity.total};
+ result.weightGapCoverage={maximumObservedGapDays:maximumObservedWeightGap,maximumGapAfterInterpolationDays:maximumWeightGap,maximumAllowedGapDays:rules.maximumWeightMeasurementGapDays,syntheticEntriesUsed:syntheticWeightRows.length,syntheticValuesUsedForEstimation:false};
  if(invalidWeightRows||invalidWeightDateRows)return refuse('invalid_weight_records_in_profile_or_period');
  if(globalIntegrity.total)return refuse('profile_food_integrity_issues');
  if(weightObservations.length<rules.minimumWeightMeasurementDays)return refuse('insufficient_weight_measurement_days');
@@ -6875,7 +6881,7 @@ function calibrateDynamicTDEE(profileData,modelInputs,startDate,endDate,options=
  let applicability=[];try{applicability=hall2011ModelApplicabilityErrors(config,initialWeight.kg)}catch{};if(applicability.length)return refuse('phase_c_model_not_applicable_to_initial_measurement');
  if((config.initialBodyFatPercent!==null&&config.initialBodyFatMeasurementDate!==initialDate)||(config.measuredRestingMetabolicRateKcalPerDay!==null&&config.measuredRestingMetabolicRateDate!==initialDate))return refuse('manual_physiological_measurements_do_not_match_initial_weight_date');
  const allIndices=weightObservations.map((_,index)=>index),trainCount=Math.max(2,Math.floor(weightObservations.length*rules.trainingFraction)),holdoutIndices=allIndices.slice(trainCount),trainingObservations=weightObservations.slice(0,trainCount),trainingScale=dynamicTdeeRobustScale(trainingObservations),scale=dynamicTdeeRobustScale(weightObservations);
- result.weightFit={trainingRobustObservationScaleKg:trainingScale,robustObservationScaleKg:scale,method:'Huber robust loss with deterministic calendar-gap-scaled AR(1) parametric residual bootstrap; the initial training fit estimates its robust scale from training weights only; original dated weights are retained and same-date records are median-aggregated for model fitting only'};
+ result.weightFit={trainingRobustObservationScaleKg:trainingScale,robustObservationScaleKg:scale,method:'Huber robust loss with deterministic calendar-gap-scaled AR(1) parametric residual bootstrap; only actual weigh-ins enter training, holdout evaluation, model fitting and bootstrap; synthetic interpolations are used only for the 14-day gap-coverage eligibility check'};
  if(trainingScale>=rules.robustScaleCeilingKg||scale>=rules.robustScaleCeilingKg)return refuse('weight_observation_variability_too_high_for_calibration');
  if(holdoutIndices.length<rules.minimumHeldOutWeightMeasurements)return refuse('insufficient_held_out_weight_measurements');
  const centralIntakes=dynamicTdeeScenarioIntakes(dailyRows,observedMean,1,1),trainFit=dynamicTdeeFitPal(config,initialWeight.kg,initialDate,centralIntakes,weightObservations,allIndices.slice(0,trainCount),trainingScale);
@@ -7170,7 +7176,7 @@ function analyticsDailyRows(start,end,profileData=analyticsCurrentProfileData())
   const sum=key=>hasFood?dayFoods.reduce((n,f)=>n+(Number(f[key])||0),0):null;
   const sodium=hasFood?dayFoods.reduce((n,f)=>n+(f.sodium!=null?(Number(f.sodium)||0):(Number(f.salt)||0)*400),0):null;
   const salt=hasFood?dayFoods.reduce((n,f)=>n+(f.salt!=null?(Number(f.salt)||0):(Number(f.sodium)||0)/400),0):null;
-  const w=profileWeights.find(x=>x.date===date),c=profileCycles.find(x=>x.date===date);
+  const w=profileWeights.find(x=>x.date===date&&!analyticsIsSyntheticWeightEntry(x)),c=profileCycles.find(x=>x.date===date);
   return {date,hasFood,calories:sum("calories"),carbs:sum("carbs"),fat:sum("fat"),protein:sum("protein"),fiber:sum("fiber"),sugar:sum("sugar"),satFat:sum("satFat"),addedSugar:sum("addedSugar"),polyFat:sum("polyFat"),monoFat:sum("monoFat"),transFat:sum("transFat"),vitaminA:sum("vitaminA"),vitaminC:sum("vitaminC"),vitaminD:sum("vitaminD"),sugarAlcohols:sum("sugarAlcohols"),calcium:sum("calcium"),calciumMg:sum("calciumMg"),iron:sum("iron"),salt,sodium,cholesterol:sum("cholesterol"),potassium:sum("potassium"),weightKg:w?Number(w.kg):null,cycle:c||null};
  });
 }
@@ -7191,7 +7197,7 @@ function analyticsDateRangeMetrics(start,end,profileData=analyticsCurrentProfile
   totals.calories+=Number.isFinite(calories)?calories:0;totals.protein+=Number.isFinite(protein)?protein:0;
  }
  const foodDays=foodByDate.size,calorieTotal=[...foodByDate.values()].reduce((sum,row)=>sum+row.calories,0),proteinTotal=[...foodByDate.values()].reduce((sum,row)=>sum+row.protein,0);
- const rangedWeights=profileWeights.filter(entry=>validIsoDate(entry?.date)&&entry.date>=start&&entry.date<=end&&Number.isFinite(Number(entry.kg))).slice().sort((a,b)=>a.date.localeCompare(b.date)||String(a.updatedAt||"").localeCompare(String(b.updatedAt||"")));
+ const rangedWeights=profileWeights.filter(entry=>!analyticsIsSyntheticWeightEntry(entry)&&validIsoDate(entry?.date)&&entry.date>=start&&entry.date<=end&&Number.isFinite(Number(entry.kg))).slice().sort((a,b)=>a.date.localeCompare(b.date)||String(a.updatedAt||"").localeCompare(String(b.updatedAt||"")));
  const workoutDates=new Set(profileWorkouts.filter(entry=>validIsoDate(entry?.date)&&entry.date>=start&&entry.date<=end).map(entry=>entry.date));
  return {start,end,days,foodDays,coveragePct:days?foodDays/days*100:0,avgCalories:foodDays?calorieTotal/foodDays:null,avgProtein:foodDays?proteinTotal/foodDays:null,weightCount:rangedWeights.length,weightChangeKg:rangedWeights.length>=2?Number(rangedWeights[rangedWeights.length-1].kg)-Number(rangedWeights[0].kg):null,workouts:workoutDates.size};
 }
@@ -7463,7 +7469,7 @@ function renderAnalyticsOverviewOptionalCards(start,end,profileData=analyticsCur
   analyticsOverviewSetCard("WeightRate",slope===null?"—":analyticsFormatSigned(slope*7,2,` ${weightUnitLabel(unit)}/wk`),`Trend across ${weighIns.length} weigh-ins`)}
  // Protein per body weight (g per lb or kg, following the weight unit).
  let refKg=weighIns.length?weighIns.reduce((t,row)=>t+row.weightKg,0)/weighIns.length:null;
- if(refKg===null){const before=(Array.isArray(profileData?.weightEntries)?profileData.weightEntries:[]).filter(e=>validIsoDate(e?.date)&&e.date<=end&&Number(e.kg)>0).sort((a,b)=>a.date.localeCompare(b.date)).pop();refKg=before?Number(before.kg):null}
+ if(refKg===null){const before=(Array.isArray(profileData?.weightEntries)?profileData.weightEntries:[]).filter(e=>!analyticsIsSyntheticWeightEntry(e)&&validIsoDate(e?.date)&&e.date<=end&&Number(e.kg)>0).sort((a,b)=>a.date.localeCompare(b.date)).pop();refKg=before?Number(before.kg):null}
  const avgProtein=current?.overviewProtein??current?.avgProtein??null;
  if(avgProtein===null||!refKg)analyticsOverviewSetCard("ProteinPerWeight","—",avgProtein===null?"No food logs in this range":"Needs a weigh-in");
  else{const per=avgProtein/kgToWeight(refKg,unit);analyticsOverviewSetCard("ProteinPerWeight",`${per.toFixed(unit==="lb"?2:1)} g/${weightUnitLabel(unit)}`,`${analyticsOverviewUseMedian?"Median":"Average"} protein ÷ ${weighIns.length?"average":"latest"} weigh-in`)}
@@ -7578,7 +7584,7 @@ function renderAnalyticsMetricPickerStatus(){
 }
 
 function analyticsWeightRangeSummary(entries,start,end,unit="lb"){
- const ranged=(Array.isArray(entries)?entries:[]).filter(entry=>validIsoDate(entry?.date)&&(!start||entry.date>=start)&&(!end||entry.date<=end)&&entry.kg!==null&&entry.kg!==undefined&&entry.kg!==""&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0).slice().sort((a,b)=>a.date.localeCompare(b.date)||String(a.updatedAt||"").localeCompare(String(b.updatedAt||"")));
+ const ranged=(Array.isArray(entries)?entries:[]).filter(entry=>!analyticsIsSyntheticWeightEntry(entry)&&validIsoDate(entry?.date)&&(!start||entry.date>=start)&&(!end||entry.date<=end)&&entry.kg!==null&&entry.kg!==undefined&&entry.kg!==""&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0).slice().sort((a,b)=>a.date.localeCompare(b.date)||String(a.updatedAt||"").localeCompare(String(b.updatedAt||"")));
  if(!ranged.length)return {count:0,latest:null,change:null,first:null};
  const first=ranged[0],latest=ranged[ranged.length-1],change=ranged.length>=2?kgToWeight(Number(latest.kg)-Number(first.kg),unit):null;
  return {count:ranged.length,latest:{date:latest.date,value:kgToWeight(Number(latest.kg),unit)},first:{date:first.date,value:kgToWeight(Number(first.kg),unit)},change};
@@ -7593,13 +7599,15 @@ function renderAnalyticsWeightSummary(start,end,profileData=analyticsCurrentProf
  host.innerHTML=`<div class="tracking-stat"><div class="label">Measurements</div><div class="value" data-analytics-value-key="weight-measurements">${summary.count}</div></div><div class="tracking-stat"><div class="label">Latest</div><div class="value" data-analytics-value-key="weight-latest">${latest}</div><div class="text-xs muted">${summary.latest?formatShortDate(summary.latest.date):"No measurement"}</div></div><div class="tracking-stat"><div class="label">Change</div><div class="value" data-analytics-value-key="weight-change">${change}</div><div class="text-xs muted">${changeMeta}</div></div>`;
 }
 function analyticsWeightMovingAveragePoints(entries,unit="lb",windowSize=7){
- const size=Math.max(2,Math.floor(Number(windowSize)||7)),sorted=(Array.isArray(entries)?entries:[]).filter(entry=>validIsoDate(entry?.date)&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0).slice().sort((a,b)=>a.date.localeCompare(b.date));
+ const size=Math.max(2,Math.floor(Number(windowSize)||7)),sorted=(Array.isArray(entries)?entries:[]).filter(entry=>!analyticsIsSyntheticWeightEntry(entry)&&validIsoDate(entry?.date)&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0).slice().sort((a,b)=>a.date.localeCompare(b.date));
  const points=[];for(let i=size-1;i<sorted.length;i++){const window=sorted.slice(i-size+1,i+1),meanKg=window.reduce((sum,entry)=>sum+Number(entry.kg),0)/size;points.push({date:sorted[i].date,value:kgToWeight(meanKg,unit),measurements:size})}
  return points;
 }
-function analyticsUniqueWeightMeasurements(entries){
- const byDate=new Map();
+function analyticsIsSyntheticWeightEntry(entry){return entry?.isSynthetic===true||entry?.syntheticType==="linear_interpolation"}
+function analyticsUniqueWeightMeasurements(entries,options={}){
+ const includeSynthetic=options?.includeSynthetic===true,byDate=new Map();
  for(const entry of Array.isArray(entries)?entries:[]){
+  if(!includeSynthetic&&analyticsIsSyntheticWeightEntry(entry))continue;
   if(!validIsoDate(entry?.date)||!Number.isFinite(Number(entry.kg))||Number(entry.kg)<=0)continue;
   if(!byDate.has(entry.date))byDate.set(entry.date,[]);
   byDate.get(entry.date).push(Number(entry.kg));
@@ -7711,7 +7719,7 @@ const ANALYTICS_MAINTENANCE_TDEE_WORKER_FUNCTIONS=[
  "defaultEnergyModelInputs","normalizeEnergyModelInputs","isEnergyModelCalendarDate","energyModelInputValidationErrors","energyModelDynamicCalibrationInputsMissing","energyModelForwardSimulationInputsMissing","energyModelRequiredInputsMissing",
  "hall2011MifflinRmrKcalPerDay","hall2011InitialComposition","hall2011ModelApplicabilityErrors","simulateHall2011AdultForward",
  "loggingQualityEventIsValid","loggingQualityEventOrder","loggingQualityFingerprint","loggingQualitySourceFingerprint","loggingQualityDaySourceFingerprint","loggingQualityEntryIdentity","loggingQualityDuplicateSignature","loggingQualityDayTotal","getLoggingEntryIntegrityFlags","getLoggingGlobalIntegrityIssues",
- "analyticsUniqueWeightMeasurements","analyticsTheilSenFitAtDate",
+ "analyticsIsSyntheticWeightEntry","analyticsUniqueWeightMeasurements","analyticsTheilSenFitAtDate",
  "maintenanceT95","maintenanceQuantile","maintenancePearsonLagOne","maintenanceCalendarLagOne","maintenanceLatestEvents","maintenanceDayDecision","maintenanceSeed","maintenanceRandom","maintenanceTheilSenBootstrapInterval","maintenanceIntakeHacInterval","estimateStableWeightMaintenance",
  "dynamicTdeeRobustScale","dynamicTdeeHuberLoss","dynamicTdeeSimulateAtPal","dynamicTdeeFitPal","dynamicTdeeFitPalLinearized","dynamicTdeeStandardNormal","dynamicTdeeBootstrapIntervals","dynamicTdeeTrendDiagnostics","dynamicTdeeMissingRunSummary","dynamicTdeeZeroIntakeRunSummary","dynamicTdeeScenarioIntakes","dynamicTdeeFitResidualDiagnostics","calibrateDynamicTDEE"
 ];
@@ -8045,9 +8053,12 @@ function renderAnalyticsMaintenanceTdee(start,end,profileData=analyticsCurrentPr
  if(wt&&Number.isFinite(wt.estimatedChangePercent)){
   put("analyticsMaintenanceWeightTrend",`${analyticsFormatSigned(wt.estimatedChangePercent,1,"%")} · ${analyticsFormatSigned(kgToWeight(wt.estimatedChangeKg,unit),1,` ${weightUnitLabel(unit)}`)}`);
   const lower=Number.isFinite(wt.lower95ChangePercent)?analyticsFormatSigned(wt.lower95ChangePercent,1,"%"):"—",upper=Number.isFinite(wt.upper95ChangePercent)?analyticsFormatSigned(wt.upper95ChangePercent,1,"%"):"—",state=wt.stability==="stable"?"inside":wt.stability==="not_stable"?"outside":"not established";
-  put("analyticsMaintenanceWeightMeta",`Weight change over the range from ${wt.measurementDays||0} weigh-in dates · 95% range ${lower} to ${upper} · steady-weight test (±${wt.equivalenceMarginPercent??3}%): ${state}`);
+  const bridgeCount=Number(d1.counts?.syntheticWeightBridgeEntries)||0,actualGap=Number(d1.counts?.maximumObservedWeightGapDays),coveredGap=Number(d1.counts?.maximumWeightMeasurementGapDays);
+  put("analyticsMaintenanceWeightMeta",`Weight change over the range from ${wt.measurementDays||0} actual weigh-in dates · 95% range ${lower} to ${upper} · steady-weight test (±${wt.equivalenceMarginPercent??3}%): ${state}${bridgeCount?` · ${bridgeCount} synthetic points bridge gaps (actual max gap ${actualGap} days; covered gap ${coveredGap} days). Synthetic values are excluded from the fit and interval.`:""}`);
  }else{
-  put("analyticsMaintenanceWeightTrend",wt?.measurementDays?`${wt.measurementDays} weigh-in date${wt.measurementDays===1?"":"s"}`:"—");put("analyticsMaintenanceWeightMeta",wt?.reason?analyticsMaintenanceReasonText(wt.reason):"Not enough dated measurements to estimate a trend.");
+  put("analyticsMaintenanceWeightTrend",wt?.measurementDays?`${wt.measurementDays} actual weigh-in date${wt.measurementDays===1?"":"s"}`:"—");
+  const bridgeCount=Number(d1.counts?.syntheticWeightBridgeEntries)||0,actualGap=Number(d1.counts?.maximumObservedWeightGapDays),coveredGap=Number(d1.counts?.maximumWeightMeasurementGapDays);
+  put("analyticsMaintenanceWeightMeta",`${wt?.reason?analyticsMaintenanceReasonText(wt.reason):"Not enough dated measurements to estimate a trend."}${bridgeCount?` ${bridgeCount} synthetic points are used only for the gap-coverage check (actual max gap ${actualGap} days; covered gap ${coveredGap} days); they are excluded from estimation and uncertainty.`:""}`);
  }
  const d1Counts=d1.counts,d2Counts=d2.counts,d1Name="Steady-weight",d2Name="Model",completeRows=[];
  // Plain-language rows: method names replace the internal D1/D2 labels.
@@ -8315,7 +8326,7 @@ function renderAnalyticsScreen(){
  const maControls=document.getElementById("weightMovingAverageControls"),maToggle=document.getElementById("weightMovingAverageToggle"),maMeta=document.getElementById("weightMovingAverageMeta");
  if(maControls)maControls.classList.toggle("hidden",analyticsWeightView!=="timeline");
  if(maToggle)maToggle.checked=analyticsWeightMovingAverage;
- const rangedWeightsForAverage=profileData.weightEntries.filter(entry=>validIsoDate(entry?.date)&&(!start||entry.date>=start)&&(!end||entry.date<=end)&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0);
+ const rangedWeightsForAverage=profileData.weightEntries.filter(entry=>!analyticsIsSyntheticWeightEntry(entry)&&validIsoDate(entry?.date)&&(!start||entry.date>=start)&&(!end||entry.date<=end)&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0);
  if(maMeta)maMeta.textContent=rangedWeightsForAverage.length>=7?"":`Available after 7 measurements in this date range · ${rangedWeightsForAverage.length}/7 recorded`;
  const methodNote=document.getElementById("analyticsWeightMethodNote");if(methodNote)methodNote.textContent=isPinkProfileActive()?"Raw points are recorded weights. The green line is a robust local trend, not a fat-mass estimate. Cycle comparisons use completed intervals between recorded period starts; unfinished cycles remain on the timeline only.":"Raw points are recorded weights. The green line is a robust local trend, not a fat-mass estimate. Missing dates are not interpolated.";
  const tabs={timeline:"analyticsWeightTimelineTab",cycleDay:"analyticsWeightCycleDayTab",cyclePattern:"analyticsWeightPhaseTab"};
@@ -8323,7 +8334,7 @@ function renderAnalyticsScreen(){
  if(analyticsActiveTab==="training")renderWorkoutStats();
  if(analyticsActiveTab==="weight"){
   const meta=document.getElementById("analyticsCycleEstimateMeta");if(meta)meta.textContent="";
-  const rangedWeights=[...profileData.weightEntries].filter(w=>validIsoDate(w?.date)&&(!start||w.date>=start)&&(!end||w.date<=end)&&Number.isFinite(Number(w.kg))&&Number(w.kg)>0).sort((a,b)=>a.date.localeCompare(b.date));
+  const rangedWeights=[...profileData.weightEntries].filter(w=>!analyticsIsSyntheticWeightEntry(w)&&validIsoDate(w?.date)&&(!start||w.date>=start)&&(!end||w.date<=end)&&Number.isFinite(Number(w.kg))&&Number(w.kg)>0).sort((a,b)=>a.date.localeCompare(b.date));
   const weightHost=document.getElementById("analyticsWeightChart"),weightLegend=document.getElementById("analyticsWeightLegend");
   if(analyticsWeightView==="timeline")renderAnalyticsWeightTimeline(weightHost,weightLegend,rows,rangedWeights,unit,profileData,start,end);
   else if(isPinkProfileActive())renderAnalyticsCycleWeightChart(weightHost,weightLegend,profileData,unit,start,end,analyticsWeightView==="cycleDay"?"cycleDay":"cyclePattern");
@@ -8883,7 +8894,7 @@ function analyticsTheilSenWithInterval(points,z=1.2816){
 }
 function analyticsGoalProjection(profileData=analyticsCurrentProfileData(),goalKg=loadGoalWeightKg()){
  if(!(goalKg>0))return null;
- const byDate=new Map();for(const e of profileData.weightEntries||[]){const kg=Number(e?.kg);if(!validIsoDate(e?.date)||!(kg>0)||e.date>today())continue;const list=byDate.get(e.date)||[];list.push(kg);byDate.set(e.date,list)}
+ const byDate=new Map();for(const e of profileData.weightEntries||[]){if(analyticsIsSyntheticWeightEntry(e))continue;const kg=Number(e?.kg);if(!validIsoDate(e?.date)||!(kg>0)||e.date>today())continue;const list=byDate.get(e.date)||[];list.push(kg);byDate.set(e.date,list)}
  const dates=[...byDate.keys()].sort();if(!dates.length)return {goalKg,status:"noData"};
  const last=dates[dates.length-1],from=addIsoDays(last,-34),window=dates.filter(d=>d>=from).map(d=>({date:d,x:dayDifference(from,d),y:byDate.get(d).reduce((t,v)=>t+v,0)/byDate.get(d).length}));
  const history=dates.filter(d=>d>=addIsoDays(last,-62)).map(d=>({date:d,kg:byDate.get(d).reduce((t,v)=>t+v,0)/byDate.get(d).length}));
@@ -9939,14 +9950,14 @@ function exportCSV(){
  if(!foods.length&&!weightEntries.length&&!cycleEntries.length&&!workoutEntries.length&&!loggingQualityEvents.length&&!hasEnergyModelInputs){showToast("No nutrition, weight, cycle, workout, logging-quality history, or model inputs to export.");return}
  const sortedDates=new Set([...foods.map(f=>f.date),...weightEntries.map(w=>w.date),...cycleEntries.map(c=>c.date),...workoutEntries.map(w=>w.date),...loggingQualityEvents.map(row=>row?.date)].filter(validIsoDate));
  const dailyRows=[...sortedDates].sort().map(date=>{
-  const dayFoods=foods.filter(f=>f.date===date),w=weightEntries.find(x=>x.date===date),c=cycleEntries.find(x=>x.date===date),workout=workoutForDate(date);
+  const dayFoods=foods.filter(f=>f.date===date),w=weightEntries.find(x=>x.date===date&&!analyticsIsSyntheticWeightEntry(x)),c=cycleEntries.find(x=>x.date===date),workout=workoutForDate(date);
   const hasFood=dayFoods.length>0,sum=key=>hasFood?dayFoods.reduce((n,f)=>n+(Number(f[key])||0),0):"";const sodium=hasFood?dayFoods.reduce((n,f)=>n+(f.sodium!=null?Number(f.sodium)||0:(Number(f.salt)||0)*400),0):"",salt=hasFood?dayFoods.reduce((n,f)=>n+(f.salt!=null?Number(f.salt)||0:(Number(f.sodium)||0)/400),0):"";const starts=cycleStarts().filter(x=>x.date<=date),lastStart=starts[starts.length-1],estimate=getCycleEstimateForDate(date);
   return [date,sum("calories"),sum("carbs"),sum("fat"),sum("protein"),sum("fiber"),sum("sugar"),sum("satFat"),sum("polyFat"),sum("monoFat"),sum("transFat"),salt,sodium,sum("cholesterol"),sum("addedSugar"),sum("potassium"),sum("vitaminA"),sum("vitaminC"),sum("calcium"),sum("iron"),sum("vitaminD"),sum("sugarAlcohols"),sum("calciumMg"),w?Number(w.kg):"",w?Number(w.kg)/0.45359237:"",c?.flow||"",c?.periodStart?"Yes":"No",lastStart?dayDifference(lastStart.date,date)+1:"",estimate?.phase||"",estimate?.cycleDay??"",estimate?.ovulationDate||"",estimate?.confidence||"",estimate?.source||"",(c?.symptoms||[]).join("; "),c?.notes||"",workout?.type?.name||"",workout?.type?.icon||"",getLoggingCompleteness(date),getLoggingCalibrationDecision(date),...csvDayQualityCells(dayFoods,date)];
  });
  const dailyHeaders=["Date","Calories (kcal)","Carbs (g)","Fat (g)","Protein (g)","Fiber (g)","Total sugars (g)","Saturated fat (g)","Polyunsaturated fat (g)","Monounsaturated fat (g)","Trans fat (g)","Salt (g)","Sodium (mg)","Cholesterol (mg)","Added sugars (g)","Potassium (mg)","Vitamin A (% DV)","Vitamin C (% DV)","Calcium (% DV)","Iron (% DV)","Vitamin D (% DV)","Sugar alcohols (g)","Calcium (mg)","Weight (kg)","Weight (lb)","Bleeding flow","Period start","Cycle day from last logged start","Estimated cycle phase","Estimated cycle day","Estimated ovulation date","Estimate confidence","Phase basis","Symptoms","Cycle notes","Workout type","Workout icon","Diary completeness","Future calibration decision",...csvDayQualityHeaders()];
  const foodHeaders=["Date","Food","Brand","Serving size","Portion logged","Calories (kcal)","Carbs (g)","Fat (g)","Protein (g)","Salt (g)","Sodium (mg)","Fiber (g)","Total sugars (g)","Saturated fat (g)","Cholesterol (mg)","Added sugars (g)","Potassium (mg)","Polyunsaturated fat (g)","Monounsaturated fat (g)","Trans fat (g)","Vitamin A (% DV)","Vitamin C (% DV)","Calcium (% DV)","Iron (% DV)","Vitamin D (% DV)","Sugar alcohols (g)","Calcium (mg)","Source quantity","Source unit"];
  const foodRows=foods.map(f=>[f.date,f.name,f.brand||"",f.serving||"",f.portionLabel||f.multiplier,f.calories,f.carbs,f.fat,f.protein,f.salt??(Number(f.sodium||0)/400),f.sodium??(Number(f.salt||0)*400),f.fiber,f.sugar,f.satFat,f.cholesterol,f.addedSugar,f.potassium,f.polyFat,f.monoFat,f.transFat,f.vitaminA,f.vitaminC,f.calcium,f.iron,f.vitaminD,f.sugarAlcohols,f.calciumMg,f.sourceQuantity,f.sourceUnit]);
- const weightRows=[...weightEntries].sort((a,b)=>a.date.localeCompare(b.date)).map(w=>[w.date,w.kg,kgToWeight(w.kg,"lb"),w.valueAtEntry,w.unitAtEntry,w.note||""]);
+ const weightRows=[...weightEntries].sort((a,b)=>a.date.localeCompare(b.date)).map(w=>[w.date,w.kg,kgToWeight(w.kg,"lb"),w.valueAtEntry,w.unitAtEntry,w.note||"",analyticsIsSyntheticWeightEntry(w)?"Yes":"No",w.syntheticType||""]);
  const cycleRows=[...cycleEntries].sort((a,b)=>a.date.localeCompare(b.date)).map(c=>[c.date,c.flow||"none",c.periodStart?"Yes":"No",(c.symptoms||[]).join("; "),c.notes||""]);
  const workoutRows=[...workoutEntries].sort((a,b)=>a.date.localeCompare(b.date)).map(w=>{const type=workoutTypeById(w.typeId);return [w.date,type?.name||"Archived workout",type?.icon||""]});
  const loggingQualityRows=[...loggingQualityEvents].sort((a,b)=>loggingQualityEventOrder(a,b)).map(row=>[row.id,row.date,row.type,row.status||"",row.decision||"",row.sourceFingerprint||"",row.flagCode||"",row.flagKey||"",row.ruleVersion||"",row.reviewed===undefined?"":String(row.reviewed),row.createdAt||"",row.updatedAt||""]);
@@ -9954,7 +9965,7 @@ function exportCSV(){
  const files=[
   {name:"daily-summary.csv",content:makeCsv(dailyHeaders,dailyRows)},
   {name:"food-entries.csv",content:makeCsv(foodHeaders,foodRows)},
-  {name:"weight-entries.csv",content:makeCsv(["Date","Weight (kg)","Weight (lb)","Entered value","Entered unit","Note"],weightRows)},
+  {name:"weight-entries.csv",content:makeCsv(["Date","Weight (kg)","Weight (lb)","Entered value","Entered unit","Note","Synthetic interpolation","Synthetic type"],weightRows)},
   {name:"cycle-entries.csv",content:makeCsv(["Date","Bleeding","Period start","Symptoms","Notes"],cycleRows)},
   {name:"workout-entries.csv",content:makeCsv(["Date","Workout type","Workout icon"],workoutRows)},
   {name:"logging-quality.csv",content:makeCsv(["Event ID","Date","Event type","Completeness status","Calibration decision","Diary source fingerprint","Flag code","Flag key","Rule version","Reviewed","Created at","Updated at"],loggingQualityRows)},
@@ -13574,7 +13585,7 @@ function renderActivityShiftNote(start,end){
 function lifeWeightUnit(){return document.getElementById("weightChartUnit")?.value==="kg"?"kg":"lb"}
 function formatSignedWeight(kg,unit=lifeWeightUnit(),digits=1){const v=kgToWeight(kg,unit);const r=Number(v.toFixed(digits));return `${r>0?"+":r<0?"−":""}${Math.abs(r).toFixed(digits)} ${weightUnitLabel(unit)}`}
 function dailyCaloriesByDate(){const map=new Map();for(const f of foods){if(!validIsoDate(f?.date))continue;map.set(f.date,(map.get(f.date)||0)+Math.max(0,Number(f.calories)||0))}return map}
-function meanKgBetween(from,to){const rows=weightEntries.filter(w=>w.date>=from&&w.date<=to&&Number(w.kg)>0);return rows.length?rows.reduce((n,w)=>n+Number(w.kg),0)/rows.length:null}
+function meanKgBetween(from,to){const rows=weightEntries.filter(w=>!analyticsIsSyntheticWeightEntry(w)&&w.date>=from&&w.date<=to&&Number(w.kg)>0);return rows.length?rows.reduce((n,w)=>n+Number(w.kg),0)/rows.length:null}
 
 // Descriptive only: compares the range with the four weeks before it. It does not
 // change D1/D2 or any stored record.
@@ -13597,7 +13608,7 @@ function dateRangeReport(range){
   if(Math.abs(kgToWeight(tissueKg,lifeWeightUnit()))>=0.05)headline=`up to ${formatSignedWeight(tissueKg)}`;
  }else if(avg!=null)lines.push("Log at least a week in the four weeks before to compare with your usual intake.");
  const beforeKg=meanKgBetween(addIsoDays(range.start,-7),addIsoDays(range.start,-1));
- const latest=[...weightEntries].filter(w=>w.date>=range.start&&w.date<=addIsoDays(last,3)&&w.date<=now&&Number(w.kg)>0).sort((a,b)=>b.date.localeCompare(a.date))[0];
+ const latest=[...weightEntries].filter(w=>!analyticsIsSyntheticWeightEntry(w)&&w.date>=range.start&&w.date<=addIsoDays(last,3)&&w.date<=now&&Number(w.kg)>0).sort((a,b)=>b.date.localeCompare(a.date))[0];
  if(beforeKg!=null&&latest){
   const change=Number(latest.kg)-beforeKg;
   lines.push(`Scale: ${formatSignedWeight(change)} by ${formatShortDate(latest.date)}, compared with the week before.`);
@@ -13665,7 +13676,7 @@ function dayIntakeTotals(date){
  return {calories:sum("calories"),carbs:sum("carbs"),sodium,sodiumCoverage:nutrientCoverage(rows,"sodium")};
 }
 function weighInExplanation(){
- const sorted=[...weightEntries].filter(w=>validIsoDate(w?.date)&&Number(w.kg)>0&&w.date<=today()).sort((a,b)=>a.date.localeCompare(b.date));
+ const sorted=[...weightEntries].filter(w=>!analyticsIsSyntheticWeightEntry(w)&&validIsoDate(w?.date)&&Number(w.kg)>0&&w.date<=today()).sort((a,b)=>a.date.localeCompare(b.date));
  if(sorted.length<2)return null;
  const latest=sorted[sorted.length-1],previous=sorted[sorted.length-2];
  if(dayDifference(previous.date,latest.date)>10)return null;
@@ -13705,7 +13716,7 @@ function cyclePhaseMatchedWeights(){
   const from=addIsoDays(start,CYCLE_MATCHED_FIRST_DAY-1);let to=addIsoDays(start,CYCLE_MATCHED_LAST_DAY-1);
   if(starts[i+1]&&starts[i+1]<=to)to=addIsoDays(starts[i+1],-1);
   if(from>today()||to<from)return;
-  const rows=weightEntries.filter(w=>w.date>=from&&w.date<=to&&Number(w.kg)>0);
+  const rows=weightEntries.filter(w=>!analyticsIsSyntheticWeightEntry(w)&&w.date>=from&&w.date<=to&&Number(w.kg)>0);
   if(rows.length)out.push({start,kg:rows.reduce((n,w)=>n+Number(w.kg),0)/rows.length,count:rows.length});
  });
  return out.slice(-6);
