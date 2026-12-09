@@ -1,6 +1,6 @@
 # MacroTrack — Isolated Historical Copy
 
-This package runs the original MacroTrack **2.18.40** client application with an independent, preloaded historical dataset. It preserves the app's original interface, client-side statistical calculations, analytics, charts, energy-balance models, weight tools, and diary workflows. It is not a redesigned dashboard or a clone of the UI.
+This package runs the original MacroTrack **2.18.41** client application with an independent, preloaded historical dataset. It preserves the app's original interface, client-side statistical calculations, analytics, charts, energy-balance models, weight tools, and diary workflows. It is not a redesigned dashboard or a clone of the UI.
 
 ## Data loaded
 
@@ -35,10 +35,14 @@ Open `http://localhost:8000/`. Do not open `index.html` directly as a `file://` 
 ## Deploy as a separate GitHub Pages app
 
 1. Create a new GitHub repository (preferably **private** because the imported history includes personal nutrition and weight data).
-2. Extract this ZIP and upload the contents of this folder to the repository root. `index.html`, `app.js`, and `initial-data.json` must all remain together at the root.
+2. Extract this ZIP and upload the contents of this folder to the repository root. `index.html`, `app.js`, and `initial-data.json.gz` must all remain together at the root.
 3. In repository Settings → Pages, select **Deploy from a branch**, choose `main`, and choose `/(root)`.
 4. Open the published Pages URL. The app initializes the data into its dedicated IndexedDB store on the first visit.
 
 ## Reset the isolated copy
 
 To return to the original imported starting dataset, remove the IndexedDB database named `MacroTrack-Isolated-Historical-20261209-v1` for the Pages site origin and reload. This does not affect the original MacroTrack app's localStorage data.
+
+
+### GitHub Pages upload note
+The historical seed is stored as `initial-data.json.gz` to keep the individual file below GitHub web upload limits. The app decompresses it in the browser before importing it into its isolated IndexedDB database. Upload this file alongside `index.html`, `app.js`, and the other root files. Use a current version of Safari, Chrome, or Edge with `DecompressionStream` support.

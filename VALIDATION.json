@@ -85,5 +85,12 @@
       "vitamin_a_pct_daily_value": 11568,
       "vitamin_c_pct_daily_value": 13077
     }
-  }
+  },
+  "version": "2.18.41",
+  "historicalSeedFile": "initial-data.json.gz",
+  "historicalSeedCompression": "gzip",
+  "historicalSeedUncompressedBytes": 36164792,
+  "historicalSeedCompressedBytes": 2629049,
+  "historicalSeedSha256": "2122fd02a438335f98954a19ecfb3e9df855928342e5d64b52cf1577784bb267",
+  "githubWebUploadLimitTarget": "under 25 MB per file"
 }

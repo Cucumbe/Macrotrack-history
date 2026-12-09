@@ -1,13 +1,13 @@
 // MacroTrack service worker. The release version is BUILD_VERSION below.
 // Every release bumps BUILD_VERSION. A new worker only waits after all required
 // app-shell assets are fetched, version-matched, and safely cached.
-const BUILD_VERSION = "2.18.40";
+const BUILD_VERSION = "2.18.41";
 const CACHE_NAME = `macrotrack-isolated-shell-${BUILD_VERSION}`;
 const ROOT_URL = new URL("./", self.registration.scope).href;
 const INDEX_URL = new URL("./index.html", self.registration.scope).href;
 const SW_URL = new URL("./sw.js", self.registration.scope).href;
 const APP_SCRIPT_URL = new URL("./app.js", self.registration.scope).href;
-const SEED_DATA_URL = new URL("./initial-data.json", self.registration.scope).href;
+const SEED_DATA_URL = new URL("./initial-data.json.gz", self.registration.scope).href;
 const VERSION_URL = new URL("./version.json", self.registration.scope).href;
 const APPLE_TOUCH_ICON_URL = new URL("./apple-touch-icon-2.16.58.png", self.registration.scope).href;
 const FAVICON_URL = new URL("./favicon-32-2.16.58.png", self.registration.scope).href;
@@ -96,7 +96,7 @@ async function verifyStagedCache() {
   if (!/^[a-f0-9]{64}$/.test(String(manifest.faviconSha256 || "")) || faviconHash !== manifest.faviconSha256) {
     throw new Error("The staged favicon SHA-256 check failed.");
   }
-  return { version: BUILD_VERSION, assets: ["index.html", "app.js", "initial-data.json", "sw.js", "version.json", new URL(APPLE_TOUCH_ICON_URL).pathname.split("/").pop(), new URL(FAVICON_URL).pathname.split("/").pop()] };
+  return { version: BUILD_VERSION, assets: ["index.html", "app.js", "initial-data.json.gz", "sw.js", "version.json", new URL(APPLE_TOUCH_ICON_URL).pathname.split("/").pop(), new URL(FAVICON_URL).pathname.split("/").pop()] };
 }
 
 self.addEventListener("install", event => {

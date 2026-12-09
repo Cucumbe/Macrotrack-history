@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- APP_VERSION = "2.18.40"; isolated historical copy -->
+<!-- APP_VERSION = "2.18.41"; isolated historical copy -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -58,9 +58,12 @@
     });
     for(const row of existing) if(row&&typeof row.key==="string"&&typeof row.value==="string") values.set(row.key,row.value);
     if(values.get(SEED_VERSION_KEY)!=="1"){
-      const response=await fetch("./initial-data.json",{cache:"no-store"});
+      const response=await fetch("./initial-data.json.gz",{cache:"no-store"});
       if(!response.ok) throw new Error("Historical seed data could not be loaded (HTTP "+response.status+").");
-      const seed=await response.json();
+      if(typeof DecompressionStream!=="function") throw new Error("This browser does not support gzip decompression. Please use an up-to-date Safari or Chrome.");
+      const compressed=await response.arrayBuffer();
+      const decompressed=new Response(new Blob([compressed]).stream().pipeThrough(new DecompressionStream("gzip")));
+      const seed=await decompressed.json();
       if(seed?.format!=="MacroTrack-isolated-seed"||seed?.schemaVersion!==1||!seed.storage||!Array.isArray(JSON.parse(seed.storage["macrotrack_food_v1"]||"null")))
         throw new Error("The imported historical data package failed its integrity check.");
       for(const [key,value] of Object.entries(seed.storage)) values.set(key,String(value));
@@ -73,7 +76,7 @@
     const show=()=>{
       const node=document.createElement("div");
       node.style="position:fixed;inset:0;z-index:999999;background:#090e18;color:#fff;display:grid;place-items:center;padding:32px;font:16px system-ui;text-align:center";
-      node.textContent="MacroTrack could not load its isolated historical data: "+(error?.message||String(error))+". Verify that initial-data.json is present and reload.";
+      node.textContent="MacroTrack could not load its isolated historical data: "+(error?.message||String(error))+". Verify that initial-data.json.gz is present and reload.";
       document.body.appendChild(node);
     };
     if(document.body)show();else document.addEventListener("DOMContentLoaded",show,{once:true});
