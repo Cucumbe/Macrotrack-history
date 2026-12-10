@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- APP_VERSION = "2.18.43"; isolated historical copy -->
+<!-- APP_VERSION = "2.18.45"; isolated historical copy -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -13,6 +13,7 @@
   const DB_NAME = "MacroTrack-Isolated-Historical-20261209-v1";
   const STORE = "kv";
   const SEED_VERSION_KEY = "macrotrack_isolated_seed_version_v1";
+  const CURRENT_SEED_VERSION = "3";
   const values = new Map();
   let dbPromise;
   const openDb = () => {
@@ -57,7 +58,7 @@
       request.onsuccess=()=>resolve(request.result||[]);request.onerror=()=>reject(request.error);
     });
     for(const row of existing) if(row&&typeof row.key==="string"&&typeof row.value==="string") values.set(row.key,row.value);
-    if(values.get(SEED_VERSION_KEY)!=="2"){
+    if(values.get(SEED_VERSION_KEY)!==CURRENT_SEED_VERSION){
       const response=await fetch("./initial-data.json.gz",{cache:"no-store"});
       if(!response.ok) throw new Error("Historical seed data could not be loaded (HTTP "+response.status+").");
       if(typeof DecompressionStream!=="function") throw new Error("This browser does not support gzip decompression. Please use an up-to-date Safari or Chrome.");
@@ -66,34 +67,58 @@
       const seed=await decompressed.json();
       if(seed?.format!=="MacroTrack-isolated-seed"||seed?.schemaVersion!==1||!seed.storage||!Array.isArray(JSON.parse(seed.storage["macrotrack_food_v1"]||"null")))
         throw new Error("The imported historical data package failed its integrity check.");
-      const existingSeedVersion=values.get(SEED_VERSION_KEY);
-      const weightKey="macrotrack_weight_entries_v1";
-      if(existingSeedVersion==="1"){
-        // Upgrade an existing isolated installation additively: preserve the user's
-        // diary, settings and actual weigh-ins; append only missing synthetic bridge dates.
-        const existingRaw=values.get(weightKey)||"[]",seedRaw=seed.storage[weightKey]||"[]";
-        let existingWeights,seedWeights;
-        try{existingWeights=JSON.parse(existingRaw);seedWeights=JSON.parse(seedRaw)}catch{throw new Error("Existing or updated weight data could not be read safely.")}
-        if(!Array.isArray(existingWeights)||!Array.isArray(seedWeights))throw new Error("Weight data has an invalid format.");
+
+      const foodKey="macrotrack_food_v1",weightKey="macrotrack_weight_entries_v1",eventsKey="macrotrack_logging_quality_events_v1";
+      const parseRows=(key)=>{try{const value=JSON.parse(values.get(key)||"[]");return Array.isArray(value)?value:[]}catch{throw new Error("Existing "+key+" data could not be read safely.")}};
+      const existingFoods=parseRows(foodKey),existingWeights=parseRows(weightKey),existingEvents=parseRows(eventsKey);
+      const seedFoods=JSON.parse(seed.storage[foodKey]||"[]"),seedWeights=JSON.parse(seed.storage[weightKey]||"[]"),seedEvents=JSON.parse(seed.storage[eventsKey]||"[]");
+      if(!seedFoods.length||!seedWeights.length||!seedEvents.length)throw new Error("The bundled historical dataset is incomplete.");
+      const writes=[];
+      const setValue=(key,value)=>{const text=String(value);values.set(key,text);writes.push({key,value:text})};
+      const existingActualWeights=existingWeights.filter(row=>row?.isSynthetic!==true&&row?.syntheticType!=="linear_interpolation");
+      const historicalDiaryMissing=existingFoods.length===0&&existingActualWeights.length===0;
+
+      if(historicalDiaryMissing){
+        // Repair an empty or prematurely version-marked historical installation.
+        // An existing partial completeness log is retained and only missing dates
+        // are filled; user settings and other records are never replaced.
+        setValue(foodKey,seed.storage[foodKey]);
+        let mergedWeights=existingWeights.slice();
+        for(const actual of seedWeights.filter(row=>row?.isSynthetic!==true&&row?.syntheticType!=="linear_interpolation")){
+          const sameDate=mergedWeights.filter(row=>row?.date===actual.date);
+          if(sameDate.some(row=>row?.isSynthetic!==true&&row?.syntheticType!=="linear_interpolation"))continue;
+          mergedWeights=mergedWeights.filter(row=>!(row?.date===actual.date&&(row?.isSynthetic===true||row?.syntheticType==="linear_interpolation")));
+          mergedWeights.push(actual);
+        }
+        const occupiedWeightDates=new Set(mergedWeights.map(row=>row?.date).filter(Boolean));
+        for(const synthetic of seedWeights.filter(row=>row?.isSynthetic===true&&row?.syntheticType==="linear_interpolation")){
+          if(!synthetic?.date||occupiedWeightDates.has(synthetic.date))continue;
+          mergedWeights.push(synthetic);occupiedWeightDates.add(synthetic.date);
+        }
+        mergedWeights.sort((a,b)=>String(a.date||"").localeCompare(String(b.date||"")));
+        setValue(weightKey,JSON.stringify(mergedWeights));
+        const eventDates=new Set(existingEvents.map(row=>row?.date).filter(Boolean));
+        const mergedEvents=[...existingEvents,...seedEvents.filter(row=>row?.date&&!eventDates.has(row.date))];
+        setValue(eventsKey,JSON.stringify(mergedEvents));
+        for(const [key,value] of Object.entries(seed.storage)){
+          if([foodKey,weightKey,eventsKey,SEED_VERSION_KEY].includes(key)||values.has(key))continue;
+          setValue(key,value);
+        }
+      }else{
+        // A non-empty installation is authoritative. Preserve all user-edited
+        // data and append only missing, explicitly synthetic weight bridge dates.
         const occupiedDates=new Set(existingWeights.map(row=>row?.date).filter(Boolean));
         const existingIds=new Set(existingWeights.map(row=>row?.id).filter(Boolean));
         const additions=seedWeights.filter(row=>row?.isSynthetic===true&&row?.syntheticType==="linear_interpolation"&&row?.date&&!occupiedDates.has(row.date)&&(!row.id||!existingIds.has(row.id)));
-        const merged=[...existingWeights,...additions].sort((a,b)=>String(a.date||"").localeCompare(String(b.date||"")));
-        values.set(weightKey,JSON.stringify(merged));
-        values.set(SEED_VERSION_KEY,"2");
-        await transact("readwrite",store=>{store.put({key:weightKey,value:JSON.stringify(merged)});store.put({key:SEED_VERSION_KEY,value:"2"});});
-      }else{
-        // Fresh installs receive the full seed. Any already-existing user setting wins.
-        const writes=[];
-        for(const [key,value] of Object.entries(seed.storage)){
-          if(!values.has(key)){values.set(key,String(value));writes.push({key,value:String(value)});}
+        if(additions.length){
+          const merged=[...existingWeights,...additions].sort((a,b)=>String(a.date||"").localeCompare(String(b.date||"")));
+          setValue(weightKey,JSON.stringify(merged));
         }
-        if(!values.has(SEED_VERSION_KEY)){values.set(SEED_VERSION_KEY,"2");writes.push({key:SEED_VERSION_KEY,value:"2"});}
-        else if(values.get(SEED_VERSION_KEY)!=="2"){
-          values.set(SEED_VERSION_KEY,"2");writes.push({key:SEED_VERSION_KEY,value:"2"});
-        }
-        if(writes.length)await transact("readwrite",store=>{for(const row of writes)store.put(row);});
+        // Fill missing ancillary keys without replacing any existing settings.
+        for(const [key,value] of Object.entries(seed.storage))if(!values.has(key))setValue(key,value);
       }
+      setValue(SEED_VERSION_KEY,CURRENT_SEED_VERSION);
+      if(writes.length)await transact("readwrite",store=>{for(const row of writes)store.put(row);});
     }
     return true;
   })();
@@ -1382,6 +1407,15 @@ body[data-color-mode="light"] .home-checkin-status svg{stroke:#16a34a}
     .analytics-overview-add-list{display:flex;flex-wrap:wrap;gap:6px}
     .analytics-overview-add{padding:7px 11px;border:1px solid var(--mt-line);border-radius:999px;background:var(--mt-inset);color:inherit;font-size:13px;font-weight:650;cursor:pointer}
     .analytics-overview-reset{justify-self:start;padding:4px 0;border:0;background:none;color:var(--mt-muted);font-size:12px;font-weight:650;text-decoration:underline;cursor:pointer}
+    .analytics-maintenance-suggestions{display:grid;gap:9px;margin:10px 0 12px;padding:10px;border:1px solid var(--mt-line);border-radius:12px;background:var(--mt-inset)}
+    .analytics-maintenance-suggestions-title{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:5px;font-size:12px;font-weight:750}
+    .analytics-maintenance-suggestions-grid{display:grid;grid-template-columns:1fr;gap:9px}
+    .analytics-maintenance-suggestion-field{display:grid;gap:5px;min-width:0}
+    .analytics-maintenance-suggestion-actions{display:flex;align-items:center;gap:7px;min-width:0}
+    .analytics-maintenance-suggestion-actions select{flex:1;min-width:0;font-size:11px}
+    .analytics-maintenance-suggestion-hint{margin:0;font-size:10px;line-height:1.4;color:var(--mt-muted)}
+    .analytics-maintenance-suggestion-actions button:disabled{opacity:.45;cursor:not-allowed}
+    @media(min-width:520px){.analytics-maintenance-suggestions-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
     .analytics-maintenance-header{display:flex;flex-direction:column;gap:4px;margin-bottom:12px;min-width:0}
     .analytics-maintenance-intro{color:#94a3b8;font-size:13px;line-height:1.45}
     .analytics-maintenance-header .analytics-maintenance-period{align-self:flex-start;margin-top:2px;padding:3px 9px;border:1px solid #34445c;border-radius:999px;text-align:left}
@@ -3429,6 +3463,21 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
           <h3 class="font-semibold analytics-note-title">Maintenance &amp; TDEE <details class="info-tip analytics-maintenance-info"><summary aria-label="Uncertainty interval information" title="Information">i</summary><div class="info-tip-popover">D1's 95% interval describes uncertainty in the mean recorded intake for eligible, observed days, using a calendar-gap-aware serial-dependence method. It does not include systematic reporting error or unknown intake on missing days. D2's 90% and 95% intervals describe fitted baseline PAL/expenditure uncertainty under the fixed Hall model inputs and its serial residual-bootstrap assumptions. They do not include all uncertainty in physiology, intake accuracy, model structure or unobserved activity. The displayed intervals are conditional, not guarantees that actual TDEE lies within them.</div></details></h3>
           <p class="analytics-maintenance-intro">Calories a day that keep your weight steady, estimated two ways from your food log and weigh-ins. They never change your goals.</p>
           <span id="analyticsMaintenanceRange" class="analytics-maintenance-period"></span>
+        </div>
+        <div id="analyticsMaintenanceSuggestions" class="analytics-maintenance-suggestions">
+          <div class="analytics-maintenance-suggestions-title"><span>Suggested model date ranges</span><span id="analyticsMaintenanceSuggestionsStatus" class="text-xs muted" aria-live="polite">Finding the longest eligible stretches…</span></div>
+          <div class="analytics-maintenance-suggestions-grid">
+            <div class="analytics-maintenance-suggestion-field">
+              <label class="compact-label" for="analyticsMaintenanceD1RangeSelect">D1 · Steady-weight average</label>
+              <div class="analytics-maintenance-suggestion-actions"><select id="analyticsMaintenanceD1RangeSelect" class="field" disabled><option>Searching…</option></select><button id="analyticsMaintenanceD1RangeApply" type="button" class="analytics-maintenance-link" onclick="applyAnalyticsMaintenanceSuggestedRange('d1')" disabled>Use D1</button></div>
+            </div>
+            <div class="analytics-maintenance-suggestion-field">
+              <label class="compact-label" for="analyticsMaintenanceD2RangeSelect">D2 · Dynamic TDEE</label>
+              <div class="analytics-maintenance-suggestion-actions"><select id="analyticsMaintenanceD2RangeSelect" class="field" disabled><option>Searching…</option></select><button id="analyticsMaintenanceD2RangeApply" type="button" class="analytics-maintenance-link" onclick="applyAnalyticsMaintenanceSuggestedRange('d2')" disabled>Use D2</button></div>
+              <p id="analyticsMaintenanceD2RangeNote" class="analytics-maintenance-suggestion-hint"></p>
+            </div>
+          </div>
+          <p class="analytics-maintenance-suggestion-hint">Ranges are ranked longest first and must pass the model’s date, diary-coverage, missing-run and actual-weigh-in thresholds. Selecting either range updates the shared Analytics date range and recalculates both models. D1 still applies its weight-stability and uncertainty tests; D2 still applies its physiological-input, Hall-model fit and validation checks.</p>
         </div>
         <div class="analytics-maintenance-estimate-grid">
           <article class="tracking-stat analytics-maintenance-estimate" aria-label="Stable-weight recorded-intake maintenance estimate">

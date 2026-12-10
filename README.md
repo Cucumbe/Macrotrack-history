@@ -1,6 +1,6 @@
 # MacroTrack — Isolated Historical Copy
 
-This package runs the original MacroTrack **2.18.43** client application with an independent, preloaded historical dataset. It preserves the app's original interface, client-side statistical calculations, analytics, charts, energy-balance models, weight tools, and diary workflows. It is not a redesigned dashboard or a clone of the UI.
+This package runs the original MacroTrack **2.18.45** client application with an independent, preloaded historical dataset. It preserves the app's original interface, client-side statistical calculations, analytics, charts, energy-balance models, weight tools, and diary workflows. It is not a redesigned dashboard or a clone of the UI.
 
 ## Data loaded
 
@@ -9,6 +9,7 @@ This package runs the original MacroTrack **2.18.43** client application with an
 - **1,303 actual weight records** from the `Weight (lbs)` column only in `Data for D1 and D2 Fixed.csv`. Weight values are stored/displayed in pounds. No nutrient column from the fixed file is imported.
 - **55 synthetic interpolated weight points** are added at the minimum count needed to split every actual-measurement gap into intervals of 14 days or less. They are marked as synthetic, displayed separately from actual weigh-ins, and are not treated as actual observations. The original 1,303 measurements are unchanged.
 - D1/D2 use synthetic points only for the 14-day gap-coverage eligibility check. All model fitting, trend estimates, train/holdout checks, bootstrap resampling, sample counts and uncertainty intervals use actual weigh-ins only. Interpolation does not create new empirical evidence or improve the uncertainty of the underlying measurements.
+- The Maintenance & TDEE section automatically scans the active profile's actual diary, logging-completeness events and weight records to find the longest structurally eligible D1 and D2 date stretches. Separate D1 and D2 dropdowns offer the longest distinct qualifying ranges first. Applying either range changes the shared Analytics date range, so both estimators recalculate. Candidate detection enforces each model's calendar-length, diary-coverage, weekday/weekend, missing-run, actual-weigh-in count/span/endpoint and synthetic-weight gap-coverage thresholds. D1's final weight-stability/uncertainty checks and D2's physiological-input, Hall-fit, held-out validation and bootstrap checks still determine whether an estimate can actually be reported; the selector does not bypass or relax those checks. The scanner runs off the main thread and does not edit diary or weight records.
 - D1/D2 also derive minimal **virtual diary-gap bridge markers** for the maximum consecutive unobserved-day check. For the imported 2017-01-01 to 2026-11-24 calibration horizon, D1 derives 9 markers to reduce the longest unobserved run from 117 to 14 days; D2 derives 26 markers to reduce it to 7 days. Markers are recalculated from current diary state and are not saved as diary records. They are placed only inside uninterrupted, wholly unobserved date runs with no food entries, Partial/Complete status, exclusions, or integrity flags. They do not mark dates Complete, create foods, impute calories, increase diary coverage, or enter model intake inputs. The original 373 unobserved days remain unobserved and continue to be handled by D2's separately labelled missing-day sensitivity scenarios.
 - **3,245 dates marked Complete**, matching the distinct dates in the expanded CSV.
 - No saved-food templates or recently logged food catalog entries are prepopulated. Automatic Recent Foods updates are disabled in this isolated copy, so diary-only entries remain diary-only.
@@ -40,7 +41,7 @@ Open `http://localhost:8000/`. Do not open `index.html` directly as a `file://` 
 1. Create a new GitHub repository (preferably **private** because the imported history includes personal nutrition and weight data).
 2. Extract this ZIP and upload the contents of this folder to the repository root. `index.html`, `app.js`, and `initial-data.json.gz` must all remain together at the root.
 3. In repository Settings → Pages, select **Deploy from a branch**, choose `main`, and choose `/(root)`.
-4. Open the published Pages URL. A fresh install initializes the full dataset in its dedicated IndexedDB store. When updating the prior 2.18.42 isolated app, this is a code-only update: it preserves existing diary entries, settings, actual weigh-ins, and the 55 synthetic weight-gap points. No seed-data migration is needed. Do not clear the site data during this update.
+4. Open the published Pages URL. A fresh install initializes the full dataset in its dedicated IndexedDB store. When updating an existing isolated app, the version 3 seed migration repairs an installation when the diary is empty and there are no actual (non-synthetic) weigh-ins. It restores the bundled diary and actual weights, fills only missing completeness-event dates, and preserves existing settings and other records. When diary entries or actual weigh-ins already exist, they remain authoritative; only missing synthetic weight-gap bridge points are appended. Do not clear site data during this update.
 
 ## Reset the isolated copy
 
@@ -49,3 +50,8 @@ To return to the original imported starting dataset (including the 55 clearly la
 
 ### GitHub Pages upload note
 The historical seed is stored as `initial-data.json.gz` to keep the individual file below GitHub web upload limits. The app decompresses it in the browser before importing it into its isolated IndexedDB database. Upload this file alongside `index.html`, `app.js`, and the other root files. Use a current version of Safari, Chrome, or Edge with `DecompressionStream` support.
+
+
+## Repairing an empty historical installation
+
+Version 2.18.45 checks the isolated IndexedDB database during startup. If the seed-version marker exists but the diary-food collection is empty and there are no actual (non-synthetic) weigh-ins, it restores the bundled diary and actual weight history from `initial-data.json.gz`. Existing synthetic weight points are retained where they do not collide with restored actual measurements. Existing logging-completeness events are preserved and only missing source dates are added. User settings are preserved. This repair is intended for installations that previously displayed zero recorded-activity dates and empty D1/D2 inputs.

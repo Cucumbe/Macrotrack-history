@@ -149,6 +149,8 @@ let analyticsMetricPickerOpen=false,analyticsExpandedChartOpen=false,analyticsOv
 const analyticsLastAnimatedValues=new Map();
 const analyticsMaintenanceTdeeResultsCache=new Map();
 const analyticsMaintenanceTdeeResultsPending=new Map();
+const analyticsMaintenanceRangeDiscoveryCache=new Map();
+const analyticsMaintenanceRangeDiscoveryPending=new Map();
 let analyticsMaintenanceTdeeWorkerSourceCache="";
 // 2.18.04: set only by the Analytics "Review Energy Model inputs" shortcut; consumed when Settings closes.
 let analyticsEnergyModelSettingsReturn=null;
@@ -5445,7 +5447,7 @@ function renderNutritionDetails(){
 }
 
 // ---------------- PRIVATE TROUBLESHOOTING LOG ----------------
-const DIAG_KEY="macrotrack_diagnostics_v1",APP_VERSION="2.18.43";
+const DIAG_KEY="macrotrack_diagnostics_v1",APP_VERSION="2.18.45";
 // App, service worker and Cloudflare Worker ship under one MacroTrack release version.
 // Render locally: the footer must not make a network request just to display the version.
 const appVersionFooter=document.getElementById("appVersionFooter");
@@ -7734,6 +7736,82 @@ function renderAnalyticsCycleOverview(start,end,profileData=analyticsCurrentProf
  host.innerHTML=`<div class="tracking-stat"><div class="label">Completed cycles</div><div class="value" data-analytics-value-key="cycle-completed">${summary.completedCycles}</div><div class="text-xs muted">Ending in selected date range</div></div><div class="tracking-stat"><div class="label">Average cycle</div><div class="value" data-analytics-value-key="cycle-average">${average}</div><div class="text-xs muted">15–60 day completed intervals</div></div><div class="tracking-stat"><div class="label">Cycle variability</div><div class="value" data-analytics-value-key="cycle-variability">${variation}</div><div class="text-xs muted">${variationMeta}</div></div><div class="tracking-stat"><div class="label">Avg. bleeding days logged</div><div class="value" data-analytics-value-key="cycle-bleeding-average">${bleedingValue}</div><div class="text-xs muted">${bleedingMeta}</div></div>`;
 }
 
+function analyticsMaintenanceDiscoverValidRanges(profileData){
+ const source=profileData&&typeof profileData==='object'?profileData:{},foods=Array.isArray(source.foods)?source.foods:[],weights=Array.isArray(source.weightEntries)?source.weightEntries:[],events=Array.isArray(source.loggingQualityEvents)?source.loggingQualityEvents:[];
+ const dateSet=new Set();for(const row of foods)if(validIsoDate(row?.date))dateSet.add(row.date);for(const row of weights)if(validIsoDate(row?.date))dateSet.add(row.date);for(const row of events)if(validIsoDate(row?.date))dateSet.add(row.date);
+ const bounds=[...dateSet].sort();if(bounds.length<2)return {d1:[],d2:[],dateStart:bounds[0]||null,dateEnd:bounds[bounds.length-1]||null,reason:'not_enough_dated_data'};
+ const firstDate=bounds[0],lastDate=bounds[bounds.length-1],n=dayDifference(firstDate,lastDate)+1;if(!(n>0)||n>12000)return {d1:[],d2:[],dateStart:firstDate,dateEnd:lastDate,reason:'date_span_out_of_range'};
+ const dates=Array.from({length:n},(_,index)=>addIsoDays(firstDate,index)),dateIndex=new Map(dates.map((date,index)=>[date,index]));
+ const eventsByDate=maintenanceLatestEvents(events),globalIntegrity=getLoggingGlobalIntegrityIssues(foods),foodDatesWithEntries=new Set(foods.map(row=>row?.date).filter(validIsoDate));
+ const eligible=new Uint8Array(n),bridgeable=new Uint8Array(n),weekday=new Uint8Array(n),weekend=new Uint8Array(n),invalidWeightDay=new Uint8Array(n);
+ const prefixEligible=new Int32Array(n+1),prefixWeekday=new Int32Array(n+1),prefixWeekend=new Int32Array(n+1),prefixWeekdayEligible=new Int32Array(n+1),prefixWeekendEligible=new Int32Array(n+1),prefixInvalidWeight=new Int32Array(n+1),prefixUnbridgeable=new Int32Array(n+1);
+ for(let index=0;index<n;index++){
+  const date=dates[index],day=maintenanceDayDecision(date,foods,eventsByDate,globalIntegrity),hard=getLoggingEntryIntegrityFlags(date,foods),total=day.status==='complete'&&day.decision!=='exclude'&&!hard.length?loggingQualityDayTotal(date,foods):null,isEligible=day.status==='complete'&&day.decision!=='exclude'&&!hard.length&&total!==null;
+  eligible[index]=isEligible?1:0;bridgeable[index]=!isEligible&&day.status==='not_confirmed'&&day.decision!=='exclude'&&!hard.length&&!foodDatesWithEntries.has(date)?1:0;
+  const isWeekend=[0,6].includes(new Date(date+'T12:00:00').getDay());weekend[index]=isWeekend?1:0;weekday[index]=isWeekend?0:1;
+  prefixEligible[index+1]=prefixEligible[index]+eligible[index];prefixWeekday[index+1]=prefixWeekday[index]+weekday[index];prefixWeekend[index+1]=prefixWeekend[index]+weekend[index];prefixWeekdayEligible[index+1]=prefixWeekdayEligible[index]+(eligible[index]&&!isWeekend?1:0);prefixWeekendEligible[index+1]=prefixWeekendEligible[index]+(eligible[index]&&isWeekend?1:0);prefixUnbridgeable[index+1]=prefixUnbridgeable[index]+(!eligible[index]&&!bridgeable[index]?1:0);
+ }
+ const invalidWeightDateRecords=weights.filter(row=>!validIsoDate(row?.date)).length;
+ for(const row of weights){if(!validIsoDate(row?.date))continue;const index=dateIndex.get(row.date);if(index!==undefined&&!(row?.kg!==null&&row?.kg!==undefined&&row?.kg!==''&&Number.isFinite(Number(row.kg))&&Number(row.kg)>0))invalidWeightDay[index]=1;}
+ for(let index=0;index<n;index++)prefixInvalidWeight[index+1]=prefixInvalidWeight[index]+invalidWeightDay[index];
+ // A non-eligible run may be bridged only when every day in that run is wholly unobserved.
+ const runs=[],runIdByDate=new Int32Array(n);runIdByDate.fill(-1);
+ for(let index=0;index<n;){if(eligible[index]){index++;continue}const start=index;let allBridgeable=true;while(index<n&&!eligible[index]){if(!bridgeable[index])allBridgeable=false;index++}const run={start,end:index-1,allBridgeable};const runId=runs.length;runs.push(run);for(let j=start;j<index;j++)runIdByDate[j]=runId;}
+ const badRunPrefixes=new Map();for(const maximum of [7,14]){const prefix=new Int32Array(runs.length+1);for(let i=0;i<runs.length;i++)prefix[i+1]=prefix[i]+(runs[i].end-runs[i].start+1>maximum&&!runs[i].allBridgeable?1:0);badRunPrefixes.set(maximum,prefix);}
+ const lowerBound=(array,value)=>{let low=0,high=array.length;while(low<high){const mid=(low+high)>>1;if(array[mid]<value)low=mid+1;else high=mid}return low};
+ const upperBound=(array,value)=>{let low=0,high=array.length;while(low<high){const mid=(low+high)>>1;if(array[mid]<=value)low=mid+1;else high=mid}return low};
+ const firstRunAtOrAfter=target=>{let low=0,high=runs.length;while(low<high){const mid=(low+high)>>1;if(runs[mid].end<target)low=mid+1;else high=mid}return low};
+ const lastRunAtOrBefore=target=>{let low=0,high=runs.length;while(low<high){const mid=(low+high)>>1;if(runs[mid].start<=target)low=mid+1;else high=mid}return low-1};
+ const overlapRunValid=(run,left,right,maximum)=>{const from=Math.max(left,run.start),to=Math.min(right,run.end),length=to-from+1;if(length<=maximum)return true;const nonBridgeable=prefixUnbridgeable[to+1]-prefixUnbridgeable[from];return nonBridgeable===0};
+ const missingRunValid=(startIndex,endIndex,maximum)=>{
+  const first=firstRunAtOrAfter(startIndex),last=lastRunAtOrBefore(endIndex);if(first>last)return true;
+  if(first===last)return overlapRunValid(runs[first],startIndex,endIndex,maximum);
+  if(!overlapRunValid(runs[first],startIndex,runs[first].end,maximum)||!overlapRunValid(runs[last],runs[last].start,endIndex,maximum))return false;
+  const badRunPrefix=badRunPrefixes.get(maximum);if(last>first+1&&badRunPrefix[last]-badRunPrefix[first+1]>0)return false;
+  return true;
+ };
+ const actualWeights=analyticsUniqueWeightMeasurements(weights.filter(row=>!analyticsIsSyntheticWeightEntry(row))),coverageWeights=analyticsUniqueWeightMeasurements(weights,{includeSynthetic:true});
+ const actualWeightDates=actualWeights.map(row=>row.date),coverageDates=coverageWeights.map(row=>row.date),coverageGaps=coverageDates.slice(1).map((date,index)=>dayDifference(coverageDates[index],date));
+ const gapSparse=[coverageGaps];for(let level=1;(1<<level)<=coverageGaps.length;level++){const half=1<<(level-1),length=coverageGaps.length-(1<<level)+1,row=new Array(Math.max(0,length));for(let index=0;index<length;index++)row[index]=Math.max(gapSparse[level-1][index],gapSparse[level-1][index+half]);gapSparse.push(row)}
+ const gapLogs=new Uint8Array(coverageGaps.length+1);for(let i=2;i<gapLogs.length;i++)gapLogs[i]=gapLogs[i>>1]+1;
+ const maxCoverageGap=(startDate,endDate)=>{const left=lowerBound(coverageDates,startDate),right=upperBound(coverageDates,endDate)-1;if(right<=left)return null;const from=left,to=right-1,length=to-from+1,level=gapLogs[length],span=1<<level;return Math.max(gapSparse[level][from],gapSparse[level][to-span+1])};
+ // Map each calendar date to the first and most recent actual weigh-in seen by that date.
+ const firstActualByDay=new Int32Array(n),lastActualByDay=new Int32Array(n);let next=0,previous=-1;
+ for(let index=0;index<n;index++){while(next<actualWeightDates.length&&actualWeightDates[next]<dates[index])next++;while(previous+1<actualWeightDates.length&&actualWeightDates[previous+1]<=dates[index])previous++;firstActualByDay[index]=next<actualWeightDates.length?next:-1;lastActualByDay[index]=previous;}
+ const rangeCoverageValid=(startIndex,endIndex,minimumCoverage,maximumMissingRun)=>{
+  const days=endIndex-startIndex+1,eligibleDays=prefixEligible[endIndex+1]-prefixEligible[startIndex],weekdays=prefixWeekday[endIndex+1]-prefixWeekday[startIndex],weekends=prefixWeekend[endIndex+1]-prefixWeekend[startIndex],weekdayEligible=prefixWeekdayEligible[endIndex+1]-prefixWeekdayEligible[startIndex],weekendEligible=prefixWeekendEligible[endIndex+1]-prefixWeekendEligible[startIndex];
+  if(eligibleDays<Math.ceil(days*minimumCoverage)||eligibleDays/days<minimumCoverage)return false;
+  const weekdayCoverage=weekdays?weekdayEligible/weekdays:0,weekendCoverage=weekends?weekendEligible/weekends:0;
+  if(weekdayCoverage<0.75||weekendCoverage<0.75||Math.abs(weekdayCoverage-weekendCoverage)>0.15)return false;
+  return missingRunValid(startIndex,endIndex,maximumMissingRun);
+ };
+ const findForModel=model=>{
+  const d1=model==='d1',rules=d1?MAINTENANCE_D1_RULES:DYNAMIC_TDEE_D2_RULES,minimumDays=rules.minimumCalendarDays,minimumWeights=rules.minimumWeightMeasurementDays,minimumSpan=rules.minimumWeightObservationSpanDays,maximumGap=rules.maximumWeightMeasurementGapDays,maximumEndpointGap=d1?rules.maximumWeightMeasurementGapDays:rules.maximumEndpointWeightGapDays,minimumCoverage=rules.minimumEligibleDiaryCoverage,maximumMissing=rules.maximumMissingRunDays,invalidDates=invalidWeightDateRecords;
+  if(globalIntegrity.total||invalidDates)return [];
+  const candidates=[];
+  for(let startIndex=0;startIndex<n-minimumDays+1;startIndex++){
+   const firstWeightIndex=firstActualByDay[startIndex];if(firstWeightIndex<0)continue;const firstWeightDate=actualWeightDates[firstWeightIndex];if(dayDifference(dates[startIndex],firstWeightDate)>maximumEndpointGap)continue;
+   let best=null;
+   for(let endIndex=n-1;endIndex>=startIndex+minimumDays-1;endIndex--){
+    const calendarDays=endIndex-startIndex+1;if(!d1&&calendarDays>3650)continue;
+    const lastWeightIndex=lastActualByDay[endIndex];if(lastWeightIndex<firstWeightIndex)continue;const lastWeightDate=actualWeightDates[lastWeightIndex];if(dayDifference(lastWeightDate,dates[endIndex])>maximumEndpointGap)continue;
+    const measurementDays=lastWeightIndex-firstWeightIndex+1,spanDays=dayDifference(firstWeightDate,lastWeightDate);if(measurementDays<minimumWeights||spanDays<minimumSpan)continue;
+    const effectiveStartIndex=d1?startIndex:dateIndex.get(firstWeightDate);if(effectiveStartIndex===undefined)continue;const effectiveDays=endIndex-effectiveStartIndex+1;if(!d1&&effectiveDays<minimumDays)continue;
+    if(prefixInvalidWeight[endIndex+1]-prefixInvalidWeight[startIndex]>0)continue;
+    if(!rangeCoverageValid(effectiveStartIndex,endIndex,minimumCoverage,maximumMissing))continue;
+    const gapAfterBridging=maxCoverageGap(dates[startIndex],dates[endIndex]);if(gapAfterBridging===null||gapAfterBridging>maximumGap)continue;
+    best={start:dates[startIndex],end:dates[endIndex],calendarDays,eligibleDays:prefixEligible[endIndex+1]-prefixEligible[effectiveStartIndex],effectiveCalendarDays:effectiveDays,eligiblePercent:(prefixEligible[endIndex+1]-prefixEligible[effectiveStartIndex])/effectiveDays*100,weightMeasurements:measurementDays,weightSpanDays:spanDays,maximumWeightGapDays:gapAfterBridging};break;
+   }
+   if(best)candidates.push(best);
+  }
+  candidates.sort((a,b)=>b.calendarDays-a.calendarDays||a.start.localeCompare(b.start)||b.end.localeCompare(a.end));
+  const selected=[];for(const candidate of candidates){const overlaps=selected.some(item=>{const intersection=Math.max(0,dayDifference(candidate.start>item.start?candidate.start:item.start,candidate.end<item.end?candidate.end:item.end)+1),shorter=Math.min(candidate.calendarDays,item.calendarDays);return shorter>0&&intersection/shorter>=0.88});if(overlaps)continue;selected.push(candidate);if(selected.length>=5)break;}
+  return selected;
+ };
+ const d1=findForModel('d1'),d2=findForModel('d2'),inputsMissing=energyModelDynamicCalibrationInputsMissing(source.energyModelInputs||{}),inputErrors=energyModelInputValidationErrors(source.energyModelInputs||{});
+ return {d1,d2,dateStart:firstDate,dateEnd:lastDate,globalIntegrityIssues:globalIntegrity.total,d2InputsReady:!inputsMissing.length&&!inputErrors.length,d2MissingInputs:inputsMissing,d2InputErrors:inputErrors,scannedCalendarDays:n};
+}
+
 // Phase F performance: a page-owned Blob Web Worker executes the existing pure D1/D2 functions off the UI thread. This is separate from app/worker.js (the unchanged Cloudflare Worker).
 const ANALYTICS_MAINTENANCE_TDEE_WORKER_FUNCTIONS=[
  "dateString","today","validIsoDate","dayDifference","addIsoDays","medianValue",
@@ -7742,7 +7820,7 @@ const ANALYTICS_MAINTENANCE_TDEE_WORKER_FUNCTIONS=[
  "loggingQualityEventIsValid","loggingQualityEventOrder","loggingQualityFingerprint","loggingQualitySourceFingerprint","loggingQualityDaySourceFingerprint","loggingQualityEntryIdentity","loggingQualityDuplicateSignature","loggingQualityDayTotal","getLoggingEntryIntegrityFlags","getLoggingGlobalIntegrityIssues",
  "analyticsIsSyntheticWeightEntry","analyticsUniqueWeightMeasurements","analyticsTheilSenFitAtDate",
  "maintenanceT95","maintenanceQuantile","maintenancePearsonLagOne","maintenanceCalendarLagOne","maintenanceLatestEvents","maintenanceDayDecision","maintenanceSeed","maintenanceRandom","maintenanceTheilSenBootstrapInterval","maintenanceIntakeHacInterval","estimateStableWeightMaintenance",
- "dynamicTdeeRobustScale","dynamicTdeeHuberLoss","dynamicTdeeSimulateAtPal","dynamicTdeeFitPal","dynamicTdeeFitPalLinearized","dynamicTdeeStandardNormal","dynamicTdeeBootstrapIntervals","dynamicTdeeTrendDiagnostics","dynamicTdeeMissingRunSummary","dynamicTdeeZeroIntakeRunSummary","dynamicTdeeScenarioIntakes","dynamicTdeeFitResidualDiagnostics","calibrateDynamicTDEE"
+ "dynamicTdeeRobustScale","dynamicTdeeHuberLoss","dynamicTdeeSimulateAtPal","dynamicTdeeFitPal","dynamicTdeeFitPalLinearized","dynamicTdeeStandardNormal","dynamicTdeeBootstrapIntervals","dynamicTdeeTrendDiagnostics","dynamicTdeeMissingRunSummary","dynamicTdeeZeroIntakeRunSummary","dynamicTdeeScenarioIntakes","dynamicTdeeFitResidualDiagnostics","calibrateDynamicTDEE","analyticsMaintenanceDiscoverValidRanges"
 ];
 function analyticsMaintenanceTdeeSignature(profileData,start,end,options={}){
  const source=profileData&&typeof profileData==="object"?profileData:{},config=normalizeEnergyModelInputs(source.energyModelInputs),foodsForProfile=Array.isArray(source.foods)?source.foods:[],weightsForProfile=Array.isArray(source.weightEntries)?source.weightEntries:[],events=Array.isArray(source.loggingQualityEvents)?source.loggingQualityEvents:[],profileId=String(source.profileId||"unknown-profile");
@@ -7766,7 +7844,7 @@ function analyticsMaintenanceTdeeWorkerSource(){
   const fn=window[name];if(typeof fn!=="function")throw new Error(`Background estimator dependency is unavailable: ${name}`);
   return fn.toString();
  }).join("\n");
- const handler=`\nself.onmessage=event=>{const data=event.data||{};try{const profile=data.profile||{},config=data.config||{};const d1=estimateStableWeightMaintenance(profile,data.start,data.end);const d2=calibrateDynamicTDEE(profile,config,data.start,data.end,data.options||{});self.postMessage({results:{d1,d2}})}catch(error){self.postMessage({error:{message:String(error?.message||error),stack:String(error?.stack||"")}})}};`;
+ const handler=`\nself.onmessage=event=>{const data=event.data||{};try{const profile=data.profile||{},config=data.config||{};if(data.mode==="discoverRanges"){self.postMessage({discovery:analyticsMaintenanceDiscoverValidRanges({...profile,energyModelInputs:config})});return}const d1=estimateStableWeightMaintenance(profile,data.start,data.end);const d2=calibrateDynamicTDEE(profile,config,data.start,data.end,data.options||{});self.postMessage({results:{d1,d2}})}catch(error){self.postMessage({error:{message:String(error?.message||error),stack:String(error?.stack||"")}})}};`;
  analyticsMaintenanceTdeeWorkerSourceCache=constants+"\n"+functions+handler;
  return analyticsMaintenanceTdeeWorkerSourceCache;
 }
@@ -7792,6 +7870,35 @@ function analyticsMaintenanceTdeeResultsAsync(profileData,start,end,options={}){
  analyticsMaintenanceTdeeResultsPending.set(signature,task);
  return task;
 }
+function analyticsMaintenanceRangeDiscoverySignature(profileData){return analyticsMaintenanceTdeeSignature(profileData,'auto-detected-ranges','auto-detected-ranges')}
+function renderAnalyticsMaintenanceSuggestedRanges(signature,discovery,status='ready'){
+ const definitions=[['d1','analyticsMaintenanceD1RangeSelect','analyticsMaintenanceD1RangeApply'],['d2','analyticsMaintenanceD2RangeSelect','analyticsMaintenanceD2RangeApply']];
+ for(const [model,selectId,buttonId] of definitions){const select=document.getElementById(selectId),button=document.getElementById(buttonId);if(!select||!button)continue;const rows=Array.isArray(discovery?.[model])?discovery[model]:[];select.replaceChildren();
+  if(rows.length){rows.forEach((row,index)=>{const option=document.createElement('option');option.value=String(index);option.textContent=`${index+1}. ${analyticsFormatDateRange(row.start,row.end)} · ${analyticsFormatNumber(row.calendarDays)} days · ${analyticsFormatNumber(row.eligiblePercent,1)}% eligible`;select.appendChild(option)});select.disabled=false;button.disabled=false;}
+  else{const option=document.createElement('option');option.value='';option.textContent=status==='loading'?'Searching…':status==='error'?'Detection unavailable':'No eligible stretch found';select.appendChild(option);select.disabled=true;button.disabled=true;}
+  select.dataset.discoverySignature=signature;
+ }
+ const message=document.getElementById('analyticsMaintenanceSuggestionsStatus');if(message){if(status==='loading')message.textContent='Scanning diary coverage and weigh-in history…';else if(status==='error')message.textContent='Automatic range detection is unavailable in this browser.';else if(discovery?.globalIntegrityIssues)message.textContent='Resolve profile-wide diary integrity issues before a range can qualify.';else{const total=(discovery?.d1?.length||0)+(discovery?.d2?.length||0);message.textContent=total?`Found ${discovery.d1.length} D1 and ${discovery.d2.length} D2 eligible stretch${total===1?'':'es'}.`: 'No stretch currently meets the structural eligibility rules.';}}
+ const d2Note=document.getElementById('analyticsMaintenanceD2RangeNote');if(d2Note&&discovery?.d2?.length&&!discovery.d2InputsReady){const missing=discovery.d2MissingInputs?.length?` Add ${discovery.d2MissingInputs.join(', ')} in Settings > Energy model inputs.`:' Correct the Energy Model inputs in Settings.';d2Note.textContent=`Date and data thresholds pass, but D2 is currently missing required model inputs.${missing}`;}else if(d2Note)d2Note.textContent='';
+}
+function requestAnalyticsMaintenanceRangeDiscovery(profileData){
+ const signature=analyticsMaintenanceRangeDiscoverySignature(profileData);if(analyticsMaintenanceRangeDiscoveryCache.has(signature)){renderAnalyticsMaintenanceSuggestedRanges(signature,analyticsMaintenanceRangeDiscoveryCache.get(signature));return}
+ if(analyticsMaintenanceRangeDiscoveryPending.has(signature)){renderAnalyticsMaintenanceSuggestedRanges(signature,null,'loading');return}
+ renderAnalyticsMaintenanceSuggestedRanges(signature,null,'loading');
+ if(typeof Worker!=='function'||typeof Blob!=='function'||typeof URL?.createObjectURL!=='function'){renderAnalyticsMaintenanceSuggestedRanges(signature,null,'error');return}
+ let worker=null,objectUrl='',timeoutId=null;const source={profileId:String(profileData.profileId||'unknown-profile'),foods:Array.isArray(profileData.foods)?profileData.foods:[],weightEntries:Array.isArray(profileData.weightEntries)?profileData.weightEntries:[],loggingQualityEvents:Array.isArray(profileData.loggingQualityEvents)?profileData.loggingQualityEvents:[]},config=normalizeEnergyModelInputs(profileData.energyModelInputs);
+ const task=new Promise((resolve,reject)=>{try{objectUrl=URL.createObjectURL(new Blob([analyticsMaintenanceTdeeWorkerSource()],{type:'text/javascript'}));worker=new Worker(objectUrl);timeoutId=setTimeout(()=>reject(new Error('Date-range discovery exceeded its time limit.')),120000);worker.onmessage=event=>{const data=event.data||{};if(data.error){reject(new Error(data.error.message||'Range discovery failed.'));return}if(!data.discovery){reject(new Error('Range discovery returned no result.'));return}resolve(data.discovery)};worker.onerror=event=>reject(new Error(event.message||'Range discovery failed to start.'));worker.onmessageerror=()=>reject(new Error('Range discovery returned unreadable data.'));worker.postMessage({mode:'discoverRanges',profile:source,config});}catch(error){reject(error)}}).then(discovery=>{analyticsMaintenanceRangeDiscoveryCache.set(signature,discovery);while(analyticsMaintenanceRangeDiscoveryCache.size>3)analyticsMaintenanceRangeDiscoveryCache.delete(analyticsMaintenanceRangeDiscoveryCache.keys().next().value);if(analyticsMaintenanceRangeDiscoverySignature(analyticsCurrentProfileData())===signature)renderAnalyticsMaintenanceSuggestedRanges(signature,discovery,'ready');return discovery}).catch(error=>{if(analyticsMaintenanceRangeDiscoverySignature(analyticsCurrentProfileData())===signature)renderAnalyticsMaintenanceSuggestedRanges(signature,null,'error');throw error}).finally(()=>{if(timeoutId!==null)clearTimeout(timeoutId);if(worker)worker.terminate();if(objectUrl)URL.revokeObjectURL(objectUrl);analyticsMaintenanceRangeDiscoveryPending.delete(signature)});
+ analyticsMaintenanceRangeDiscoveryPending.set(signature,task);task.catch(()=>{});
+}
+function applyAnalyticsMaintenanceSuggestedRange(model){
+ const source=analyticsCurrentProfileData(),signature=analyticsMaintenanceRangeDiscoverySignature(source),discovery=analyticsMaintenanceRangeDiscoveryCache.get(signature),select=document.getElementById(model==='d2'?'analyticsMaintenanceD2RangeSelect':'analyticsMaintenanceD1RangeSelect');
+ if(!discovery||!select||select.dataset.discoverySignature!==signature)return false;const rows=Array.isArray(discovery[model])?discovery[model]:[],index=Number(select.value),range=Number.isInteger(index)?rows[index]:null;if(!range)return false;
+ const start=document.getElementById('analyticsStartDate'),end=document.getElementById('analyticsEndDate'),preset=document.getElementById('analyticsRangePreset');if(!start||!end||!preset)return false;
+ start.value=range.start;end.value=range.end;preset.value='custom';analyticsCustomDatesEditing=false;analyticsChartRangeZoomStack.length=0;setAnalyticsRangePresetVisibility();handleAnalyticsCustomDateChange();
+ const message=document.getElementById('analyticsMaintenanceSuggestionsStatus');if(message)message.textContent=`Applied ${model.toUpperCase()} range: ${analyticsFormatDateRange(range.start,range.end)}. Both estimates are recalculating.`;
+ return true;
+}
+
 function analyticsMaintenanceReasonText(code){
  const messages={
   valid_explicit_observation_dates_required:"Choose valid start and end dates.",
@@ -8005,12 +8112,14 @@ function renderAnalyticsMaintenanceTdee(start,end,profileData=analyticsCurrentPr
  const d1Value=document.getElementById("analyticsMaintenanceD1Value"),d2Value=document.getElementById("analyticsMaintenanceD2Value"),d1State=document.getElementById("analyticsMaintenanceD1State"),d2State=document.getElementById("analyticsMaintenanceD2State");
  const setValue=(node,value)=>{if(node)node.textContent=value;};
  const d1Period=document.getElementById("analyticsMaintenanceD1Period"),d2Period=document.getElementById("analyticsMaintenanceD2Period"),d2Trajectory=document.getElementById("analyticsMaintenanceD2Trajectory");
+ const profileDataForAnalysis={...(profileData||{}),energyModelInputs:normalizeEnergyModelInputs(profileData?.energyModelInputs)};
+ requestAnalyticsMaintenanceRangeDiscovery(profileDataForAnalysis);
  renderActivityShiftNote(rangeInvalid?"":start,end);
  if(rangeInvalid||!validIsoDate(start)||!validIsoDate(end)||start>end){
   renderAnalyticsMaintenanceRangeBars(null,null);
   put("analyticsMaintenanceRange","Invalid date range");setValue(d1Value,"—");setValue(d2Value,"—");setValue(d1State,"Choose valid dates");setValue(d2State,"Choose valid dates");put("analyticsMaintenanceD1Interval","No estimate for an invalid range.");put("analyticsMaintenanceD2Interval","No estimate for an invalid range.");setValue(d1Period,"");setValue(d2Period,"");setValue(d2Trajectory,"");put("analyticsMaintenanceD2Inputs","");put("analyticsMaintenanceD2Sensitivity","");put("analyticsMaintenanceWeightTrend","—");put("analyticsMaintenanceWeightMeta","Choose a valid date range.");put("analyticsMaintenanceCompleteness","—");put("analyticsMaintenanceCompletenessMeta","");put("analyticsMaintenanceCoverage","—");put("analyticsMaintenanceCoverageMeta","");put("analyticsMaintenanceExclusions","—");put("analyticsMaintenanceReviewMeta","");document.getElementById("analyticsMaintenanceCycleContext")?.classList.add("hidden");document.getElementById("analyticsMaintenanceD2SettingsAction")?.classList.add("hidden");hideAnalyticsMaintenanceUnusedDays();return;
  }
- const profileDataForAnalysis={...(profileData||{}),energyModelInputs:normalizeEnergyModelInputs(profileData?.energyModelInputs)},signature=analyticsMaintenanceTdeeSignature(profileDataForAnalysis,start,end),results=analyticsMaintenanceTdeeResultsCache.get(signature),unit=document.getElementById("weightChartUnit")?.value||"lb";
+ const signature=analyticsMaintenanceTdeeSignature(profileDataForAnalysis,start,end),results=analyticsMaintenanceTdeeResultsCache.get(signature),unit=document.getElementById("weightChartUnit")?.value||"lb";
  put("analyticsMaintenanceRange",analyticsFormatDateRange(start,end));
  if(!results){
   renderAnalyticsMaintenanceRangeBars(null,null);

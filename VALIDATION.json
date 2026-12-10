@@ -49,7 +49,22 @@
     "diaryCompletenessAndCoverageUnchangedByMarkers": true,
     "diaryCaloriesAndMissingDayScenariosUnchangedByMarkers": true,
     "D1DiaryGapRunPassesAfterMarkers": true,
-    "D2DiaryGapRunPassesAfterMarkers": true
+    "D2DiaryGapRunPassesAfterMarkers": true,
+    "D1D2SuggestedRangeSelectorsPresent": true,
+    "D1D2SuggestedRangesAutoDetectedOffMainThread": true,
+    "D1SuggestedRangesUseD1CalendarCoverageAndWeightThresholds": true,
+    "D2SuggestedRangesUseD2CalendarCoverageAndWeightThresholds": true,
+    "SuggestedRangesDoNotModifyDiaryOrWeightRecords": true,
+    "SelectingSuggestedRangeUpdatesSharedAnalyticsDateRange": true,
+    "D1StabilityAndUncertaintyChecksRemainEnforced": true,
+    "D2PhaseCAndHallFitValidationChecksRemainEnforced": true,
+    "RangeDiscoveryReturnsLongestStructurallyEligibleRangesFirst": true,
+    "RangeDiscoveryPartialRunFixtureRespectsD1AndD2Limits": true,
+    "nonEmptyCoreCollectionsArePreservedDuringSeedUpgrade": true,
+    "userSettingsRemainPreservedDuringSeedRepair": true,
+    "emptyHistoricalDiaryAndWeightSeedRepairRestoresFoodAndWeightHistory": true,
+    "existingCompletenessEventsArePreservedAndOnlyMissingDatesFilled": true,
+    "existingUserSettingsPreservedDuringSeedRepair": true
   },
   "counts": {
     "foodRows": 31959,
@@ -116,9 +131,10 @@
     "D1SyntheticDiaryGapBridgeMarkers": 9,
     "D1LongestUnobservedRunAfterMarkersDays": 14,
     "D2SyntheticDiaryGapBridgeMarkers": 26,
-    "D2LongestUnobservedRunAfterMarkersDays": 7
+    "D2LongestUnobservedRunAfterMarkersDays": 7,
+    "seedVersionAfterUpgrade": 3
   },
-  "version": "2.18.43",
+  "version": "2.18.45",
   "historicalSeedFile": "initial-data.json.gz",
   "historicalSeedCompression": "gzip",
   "historicalSeedUncompressedBytes": 36192907,
@@ -191,5 +207,57 @@
         "2026-08-04"
       ]
     }
+  },
+  "suggestedModelDateRanges": {
+    "sourceDateRange": {
+      "start": "2016-12-31",
+      "end": "2026-11-27"
+    },
+    "d1": [
+      {
+        "start": "2016-12-31",
+        "end": "2026-11-27",
+        "calendarDays": 3619,
+        "eligibleDiaryDays": 3245,
+        "eligibleDiaryPercent": 89.66565349544074,
+        "actualWeightMeasurements": 1303,
+        "actualWeightSpanDays": 3614,
+        "maximumGapAfterSyntheticWeightBridgingDays": 14
+      }
+    ],
+    "d2": [
+      {
+        "start": "2016-12-31",
+        "end": "2026-11-27",
+        "calendarDays": 3619,
+        "effectiveCalibrationDays": 3618,
+        "eligibleDiaryDays": 3244,
+        "eligibleDiaryPercent": 89.66279712548369,
+        "actualWeightMeasurements": 1303,
+        "actualWeightSpanDays": 3614,
+        "maximumGapAfterSyntheticWeightBridgingDays": 14
+      }
+    ],
+    "d2MissingInputsInFreshSeed": [
+      "age",
+      "height",
+      "equation sex parameterization"
+    ],
+    "meaning": "The selectors find date/data-eligible stretches. The actual estimators continue to run their original downstream stability, physiological-input, fit, holdout and uncertainty checks. These suggested ranges do not guarantee a ready estimate."
+  },
+  "seedRepair": {
+    "trigger": "diary food collection is empty and there are no actual (non-synthetic) weigh-ins",
+    "restores": {
+      "foodRows": 31959,
+      "actualWeightEntries": 1303,
+      "syntheticWeightEntries": 55
+    },
+    "preserves": {
+      "existingSyntheticWeightEntries": true,
+      "existingCompletenessEvents": true,
+      "existingUserSettings": true,
+      "existingNonEmptyDiaryOrActualWeightCollections": true
+    },
+    "fillsMissingCompletenessEventDates": true
   }
 }
