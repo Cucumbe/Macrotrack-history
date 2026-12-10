@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- APP_VERSION = "2.18.45"; isolated historical copy -->
+<!-- APP_VERSION = "2.18.46"; isolated historical copy -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -3470,6 +3470,7 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
             <div class="analytics-maintenance-suggestion-field">
               <label class="compact-label" for="analyticsMaintenanceD1RangeSelect">D1 · Steady-weight average</label>
               <div class="analytics-maintenance-suggestion-actions"><select id="analyticsMaintenanceD1RangeSelect" class="field" disabled><option>Searching…</option></select><button id="analyticsMaintenanceD1RangeApply" type="button" class="analytics-maintenance-link" onclick="applyAnalyticsMaintenanceSuggestedRange('d1')" disabled>Use D1</button></div>
+              <p id="analyticsMaintenanceD1RangeNote" class="analytics-maintenance-suggestion-hint"></p>
             </div>
             <div class="analytics-maintenance-suggestion-field">
               <label class="compact-label" for="analyticsMaintenanceD2RangeSelect">D2 · Dynamic TDEE</label>
@@ -3477,7 +3478,7 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
               <p id="analyticsMaintenanceD2RangeNote" class="analytics-maintenance-suggestion-hint"></p>
             </div>
           </div>
-          <p class="analytics-maintenance-suggestion-hint">Ranges are ranked longest first and must pass the model’s date, diary-coverage, missing-run and actual-weigh-in thresholds. Selecting either range updates the shared Analytics date range and recalculates both models. D1 still applies its weight-stability and uncertainty tests; D2 still applies its physiological-input, Hall-model fit and validation checks.</p>
+          <p class="analytics-maintenance-suggestion-hint">Only ranges that pass the full estimator are selectable. Detection screens hundreds of date windows, then runs the complete D1 or D2 estimator on the three highest-ranked candidates for each model to keep discovery responsive on mobile. It checks calendar length, diary coverage, missing runs, actual weigh-ins, uncertainty, stability and model-fit requirements. If none of the fully tested candidates pass, the selector stays disabled and the note shows the best-ranked tested candidate, its rejection reason, and how many candidates were fully checked. Other pre-screened candidates may remain untested; no model thresholds are relaxed. Selecting a successful range updates the shared Analytics date range and recalculates both models.</p>
         </div>
         <div class="analytics-maintenance-estimate-grid">
           <article class="tracking-stat analytics-maintenance-estimate" aria-label="Stable-weight recorded-intake maintenance estimate">
