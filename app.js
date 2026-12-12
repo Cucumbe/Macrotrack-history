@@ -6,7 +6,7 @@ const MACRO_DISPLAY_LETTERS=Object.freeze({protein:"P",carbs:"C",fat:"F"});
 const MACRO_DISPLAY_NAMES=Object.freeze({protein:"Protein",carbs:"Carbs",fat:"Fat"});
 // "P 20g · C 8g · F 4g" with each letter group in its macro colour. format() turns a value into text.
 function macroInlineMarkup(values,{unit="g",format=fmtWhole,sep=" · "}={}){
- return MACRO_DISPLAY_ORDER.map(key=>{const missing=Array.isArray(values?.unreported)&&values.unreported.includes(key);const shown=missing?"—":String(format(values?.[key]));return `<span class="macro-text-${key}">${MACRO_DISPLAY_LETTERS[key]} ${escapeHTML(shown)}${missing?"":unit}</span>`}).join(sep);
+ return MACRO_DISPLAY_ORDER.map(key=>`<span class="macro-text-${key}">${MACRO_DISPLAY_LETTERS[key]} ${escapeHTML(String(format(values?.[key])))}${unit}</span>`).join(sep);
 }
 // Arranges static macro groups ([data-macro-group] holding contiguous [data-macro] children) in MACRO_DISPLAY_ORDER.
 function applyMacroDisplayOrder(root=document){
@@ -21,7 +21,7 @@ const STORAGE_KEY="macrotrack_food_v1",GOAL_KEY="macrotrack_goals_v1",WEIGHT_KEY
 // 2.18.15: quick estimates and nutrient coverage (see the Lifestyle logging block).
 const QUICK_ESTIMATE_SOURCE="Quick estimate",LIFE_CONTEXT_KEY="macrotrack_life_context_v1",DAILY_ACTIVITY_KEY="macrotrack_daily_activity_v1",DAILY_RATINGS_KEY="macrotrack_daily_ratings_v1";
 const NUTRIENT_COVERAGE_FULL=0.95;
-const NUTRIENT_COVERAGE_KEYS=["protein","carbs","fat","fiber","sugar","satFat","polyFat","monoFat","transFat","sodium","cholesterol","addedSugar","potassium","vitaminA","vitaminC","calcium","iron","vitaminD","sugarAlcohols"];
+const NUTRIENT_COVERAGE_KEYS=["fiber","sugar","satFat","polyFat","monoFat","transFat","sodium","cholesterol","addedSugar","potassium","vitaminA","vitaminC","calcium","iron"];
 const LOGGING_QUALITY_RULE_VERSION="logging-quality-r1",LOGGING_QUALITY_ANOMALY_VERSION="daily-intake-mad-v1";
 const WORKOUT_TYPES_KEY="macrotrack_workout_types_v1",WORKOUT_ENTRIES_KEY="macrotrack_workout_entries_v1";
 // Keep these icon IDs stable: existing workout types and backups store the IDs.
@@ -126,14 +126,20 @@ function defaultWorkoutTypes(){return [
  {id:"leg_day",name:"Leg Day",icon:"sketch-barbell-squat",order:2,active:true,createdAt:"",updatedAt:""}
 ]}
 const ANALYTICS_FILTERS_KEY="macrotrack_analytics_custom_filters_v1";
-const RECENT_FOODS_LIMIT=300;
-const RECENT_FOOD_TOMBSTONES_KEY="macrotrack_recent_food_tombstones_v1";
+const MY_FOODS_KEY="macrotrack_my_foods_v1";
+const MY_FOODS_LIMIT=300;
+// Read once by the migration below, then removed from the device.
+const LEGACY_FOOD_KEYS=["macrotrack_saved_foods_v1","macrotrack_recent_foods_v1","macrotrack_recent_food_tombstones_v1"];
+const MY_FOOD_ORIGINS=["custom","edited","database","scan"];
+const MY_FOOD_META_FIELDS=new Set(["id","aliases","starred","starredAt","lastUsed","useCount","useCounts","lastAmount","origin","createdAt","updatedAt","savedAt","timestamp","date","multiplier","portionLabel","portionUnit","portionAmount","estimated","estimateLevel","mealId"]);
+const MEAL_NUTRIENTS=["calories","protein","carbs","fat","salt","sodium","fiber","sugar","satFat","cholesterol","addedSugar","potassium","polyFat","monoFat","transFat","vitaminA","vitaminC","calcium","iron"];
+// Diary entries logged from a saved meal (recipe). See "MEAL FORMAT" below.
+const LOGGED_MEAL_SOURCE="Saved meal";
 const defaultOtherNutrientGoals={fiber:38,sugar:75,satFat:22,polyFat:null,monoFat:null,transFat:0,cholesterol:300,sodium:2300,potassium:3500,vitaminA:100,vitaminC:100,calcium:100,iron:100};
 const defaultGoals={calories:2000,protein:150,carbs:200,fat:65,macroMode:"grams",macroPercent:{carbs:40,fat:30,protein:30},otherNutrients:{...defaultOtherNutrientGoals}};
-let goals=loadGoals(),foods=loadFoods(),savedFoods=loadSavedFoods(),recentFoods=loadRecentFoods(),weightEntries=loadWeightEntries(),cycleEntries=loadCycleEntries(),meals=loadMeals(),loggingQualityEvents=loadLoggingQualityEvents(),energyModelInputs=loadEnergyModelInputs(),selectedDate=(foods.length?foods.reduce((latest,row)=>row.date>latest?row.date:latest,foods[0].date):today()),editingId=null,editingSavedFoodId=null,editingWeightId=null,editingCycleId=null,toastTimer=null,weightCycleView="timeline";
+let goals=loadGoals(),foods=loadFoods(),weightEntries=loadWeightEntries(),cycleEntries=loadCycleEntries(),meals=loadMeals(),myFoods=loadMyFoods(),loggingQualityEvents=loadLoggingQualityEvents(),energyModelInputs=loadEnergyModelInputs(),selectedDate=today(),editingId=null,editingWeightId=null,editingCycleId=null,toastTimer=null,weightCycleView="timeline";
 let workoutTypes=loadWorkoutTypes(),workoutEntries=loadWorkoutEntries(),editingWorkoutTypeId=null,workoutDraftIcon="dumbbell",workoutManagerOpen=false;
-let mealDraft=null,mealDraftOriginal="",mealPickerCandidates=[],mealPickerSelectedKeys=new Set(),mealIngredientCaptureMode=false,mealIngredientTargetId=null,mealEditorReturnTo="meals",mealLogUnit="serving",mealAmountEaten=1;
-let editingRecentFoodId=null,editingRecentFoodOriginal=null;
+let mealDraft=null,mealDraftOriginal="",mealPickerCandidates=[],mealPickerSelectedKeys=new Set(),mealIngredientCaptureMode=false,mealIngredientTargetId=null,mealEditorReturnTo="meals",mealLogUnit="serving",mealAmountEaten=1,mealEditorEntryId=null;
 let pendingLabelPhotoUrl=null; // Legacy first-photo alias; temporary URLs are never persisted.
 let pendingLabelPhotoUrls=[]; // Ordered originals selected for this scan.
 let pendingLabelPhotoIndex=0; // Retained when the full-screen viewer is closed and reopened.
@@ -143,14 +149,15 @@ let analyticsWeightView="timeline",analyticsWeightMovingAverage=false;
 let analyticsComparePreset="weightCalories";
 let analyticsActiveTab="overview",analyticsRangeInitialized=false,analyticsRangeProfileId="";
 // 2.18.18 range bubble state and the chart drag-to-zoom history (each entry is the range before a zoom).
-let analyticsRangePickerOpen=false,analyticsRangePickerCloseTimer=null,analyticsCustomDatesEditing=false;const analyticsChartRangeZoomStack=[];
+let analyticsRangePickerOpen=false,analyticsRangePickerCloseTimer=null,analyticsCustomDatesEditing=false;const analyticsChartRangeZoomStack=[],analyticsChartRangeRedoStack=[];
+function clearAnalyticsChartRangeHistory(){analyticsChartRangeZoomStack.length=0;analyticsChartRangeRedoStack.length=0}
 let workoutManagementOpen=false,weightManagementOpen=false,cycleManagementOpen=false;
 let analyticsMetricPickerOpen=false,analyticsExpandedChartOpen=false,analyticsOverlayReturnFocus=null,analyticsModalPreviousOverflow="",analyticsSelectedChartPoint=null;
 const analyticsLastAnimatedValues=new Map();
-const analyticsMaintenanceTdeeResultsCache=new Map();
-const analyticsMaintenanceTdeeResultsPending=new Map();
-let analyticsMaintenanceTdeeWorkerSourceCache="";
-// 2.18.04: set only by the Analytics "Review Energy Model inputs" shortcut; consumed when Settings closes.
+const analyticsMaintenanceResultsCache=new Map();
+const analyticsMaintenanceResultsPending=new Map();
+let analyticsMaintenanceWorkerSourceCache="";
+// Set only by the Analytics "Add age, height and sex" shortcut; consumed when Settings closes.
 let analyticsEnergyModelSettingsReturn=null;
 const ANALYTICS_VIEW_PREFERENCES_KEY="macrotrack_analytics_view_preferences_v1";
 const ANALYTICS_RANGE_PRESETS=new Set(["1week","1month","2months","3months","6months","1year","sinceStartingWeight","all","custom"]);
@@ -175,10 +182,7 @@ const ANALYTICS_COMPARE_SERIES=[
  {source:"vitaminA",key:"idx_vitaminA",label:"Vitamin A",unit:"% DV",color:"#c084fc"},
  {source:"vitaminC",key:"idx_vitaminC",label:"Vitamin C",unit:"% DV",color:"#fb7185"},
  {source:"calcium",key:"idx_calcium",label:"Calcium",unit:"% DV",color:"#a3e635"},
- {source:"iron",key:"idx_iron",label:"Iron",unit:"% DV",color:"#f97316"},
- {source:"vitaminD",key:"idx_vitaminD",label:"Vitamin D",unit:"% DV",color:"#38bdf8"},
- {source:"sugarAlcohols",key:"idx_sugarAlcohols",label:"Sugar alcohols",unit:"g",color:"#a78bfa"},
- {source:"calciumMg",key:"idx_calciumMg",label:"Calcium",unit:"mg",color:"#fbbf24"}
+ {source:"iron",key:"idx_iron",label:"Iron",unit:"% DV",color:"#f97316"}
 ];
 const ANALYTICS_FOOD_SOURCE_NUTRIENTS=[
  {key:"calories",label:"Calories",unit:"kcal",precision:0},
@@ -199,10 +203,7 @@ const ANALYTICS_FOOD_SOURCE_NUTRIENTS=[
  {key:"vitaminA",label:"Vitamin A",unit:"% DV",precision:1},
  {key:"vitaminC",label:"Vitamin C",unit:"% DV",precision:1},
  {key:"calcium",label:"Calcium",unit:"% DV",precision:1},
- {key:"iron",label:"Iron",unit:"% DV",precision:1},
- {key:"vitaminD",label:"Vitamin D",unit:"% DV",precision:1},
- {key:"sugarAlcohols",label:"Sugar alcohols",unit:"g",precision:1},
- {key:"calciumMg",label:"Calcium",unit:"mg",precision:1}
+ {key:"iron",label:"Iron",unit:"% DV",precision:1}
 ];
 const ANALYTICS_COMPARE_PRESETS={
  weightCalories:["idx_weight","idx_calories"],
@@ -210,9 +211,7 @@ const ANALYTICS_COMPARE_PRESETS={
  macronutrients:["idx_carbs","idx_fat","idx_protein"],
  otherNutrients:["idx_fiber","idx_sugar","idx_satFat","idx_polyFat","idx_monoFat","idx_transFat","idx_addedSugar","idx_salt"],
  minerals:["idx_sodium","idx_potassium","idx_cholesterol"],
- vitamins:["idx_vitaminA","idx_vitaminC","idx_calcium","idx_iron","idx_vitaminD"],
- calciumMass:["idx_calciumMg"],
- sugarAlcohols:["idx_sugarAlcohols"]
+ vitamins:["idx_vitaminA","idx_vitaminC","idx_calcium","idx_iron"]
 };
 
 // Encrypted cloud backup state. The passphrase is never stored; only a non-extractable
@@ -225,7 +224,7 @@ const CLOUD_BACKUP_DIRTY_KEY="macrotrack_cloud_backup_pending_v1";
 const CLOUD_BACKUP_AUTO_INTERVAL_MS=60*60*1000; // At most one automatic R2 upload per hour when data changed.
 const CLOUD_BACKUP_DEBOUNCE_MS=15*1000; // Coalesce a short burst of local saves before checking the snapshot.
 const CLOUD_BACKUP_RECOVERY_VERSION_KEY="macrotrack_cloud_backup_recovery_version_v1";
-const CLOUD_KEY_DB_NAME="macrotrack-isolated-cloud-key-v1",CLOUD_KEY_STORE="keys";
+const CLOUD_KEY_DB_NAME="macrotrack-cloud-key-v1",CLOUD_KEY_STORE="keys";
 const CLOUD_KDF_ITERATIONS=310000,CLOUD_BACKUP_FORMAT="MacroTrack-encrypted-cloud-backup",CLOUD_BACKUP_VERSION=1;
 let cloudBackupKey=null,cloudBackupKeyRecord=null,cloudBackupTimer=null,cloudBackupBusy=false,cloudBackupPending=false,cloudBackupManualPending=false,cloudBackupInitPromise=null;
 
@@ -237,27 +236,321 @@ function loadGoals(){
   return {...defaultGoals,...s,macroMode:s.macroMode==="percent"?"percent":"grams",macroPercent:{...defaultGoals.macroPercent,...(s.macroPercent||{})},otherNutrients:{...defaultOtherNutrientGoals,...(s.otherNutrients||{})}};
  }catch{return {...defaultGoals,macroPercent:{...defaultGoals.macroPercent},otherNutrients:{...defaultOtherNutrientGoals}}}
 }
-function loadFoods(){try{const s=JSON.parse(macroTrackIsolatedStorage.getItem(STORAGE_KEY));return Array.isArray(s)?s:[]}catch{return []}}
-function loadSavedFoods(){try{const s=JSON.parse(macroTrackIsolatedStorage.getItem("macrotrack_saved_foods_v1"));return Array.isArray(s)?s:[]}catch{return []}}
-function loadRecentFoods(){try{const s=JSON.parse(macroTrackIsolatedStorage.getItem("macrotrack_recent_foods_v1"));return Array.isArray(s)?s.filter(f=>String(f?.name||"").trim()):[]}catch{return []}}
+function loadFoods(){let rows=[];try{const s=JSON.parse(macroTrackIsolatedStorage.getItem(STORAGE_KEY));if(Array.isArray(s))rows=s}catch{}return migrateLoggedMeals(rows,loadMeals())}
+// ---------------- MY FOODS ----------------
+// One stored list per profile. Each record is a food definition (name, brand, serving,
+// nutrients, source) plus personal metadata: starred, lastUsed, useCount (per-device
+// counters in useCounts, so two devices never lose a use when they merge), lastAmount,
+// origin (custom, edited, database or scan) and updatedAt (when the definition changed).
+// Diary entries and meal ingredients are copies: editing a food never changes them.
+function myFoodNewId(){return "food_"+(crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+Math.random().toString(36).slice(2))}
+function myFoodStamp(value){const t=Date.parse(String(value||""));return Number.isFinite(t)?t:0}
+function myFoodIdentity(food){return foodIdentityKey(food||{})}
+function myFoodDefinition(food){const out={};for(const [key,value] of Object.entries(food||{})){if(MY_FOOD_META_FIELDS.has(key)||key.startsWith("_"))continue;out[key]=value}return out}
+function myFoodDefinitionKey(food){const d=myFoodDefinition(food);return JSON.stringify(Object.keys(d).sort().map(key=>[key,d[key]]))}
+// Database, online and AI results can be found again; manual entries cannot.
+function myFoodOriginForData(data,scan=false){
+ if(scan)return "scan";
+ const source=String(data?.source||"").trim().toLowerCase();
+ if(data?._usdaFdcId)return "database";
+ return !source||["manual entry","your food history","saved meal","quick estimate"].includes(source)?"custom":"database";
+}
+function myFoodPrunable(food){return !food.starred&&(food.origin==="database"||food.origin==="scan")}
+function myFoodRecency(food){return myFoodStamp(food.lastUsed)||myFoodStamp(food.updatedAt)||myFoodStamp(food.createdAt)}
+function myFoodAliveStamp(food){return Math.max(myFoodStamp(food.updatedAt),myFoodStamp(food.lastUsed),myFoodStamp(food.starredAt),myFoodStamp(food.createdAt))}
+function normalizeMyFoodAmount(value){
+ if(!value||typeof value!=="object")return null;
+ const amount=Number(value.amount),multiplier=Number(value.multiplier);
+ if(!(amount>0)||!Number.isFinite(amount))return null;
+ return {amount,unit:String(value.unit||"serving"),label:String(value.label||""),multiplier:multiplier>0&&Number.isFinite(multiplier)?multiplier:1};
+}
+function normalizeMyFood(row){
+ if(!row||typeof row!=="object"||!String(row.name||"").trim())return null;
+ const food={...myFoodDefinition(row)};
+ food.name=String(row.name).trim();food.brand=String(row.brand||"").trim();
+ food.id=String(row.id||"")||myFoodNewId();
+ const aliases=[...new Set((Array.isArray(row.aliases)?row.aliases:[]).map(String).filter(id=>id&&id!==food.id))];
+ if(aliases.length)food.aliases=aliases;
+ food.origin=MY_FOOD_ORIGINS.includes(row.origin)?row.origin:"custom";
+ food.starred=row.starred===true;
+ food.starredAt=String(row.starredAt||"");
+ food.lastUsed=String(row.lastUsed||"");
+ const counts={};
+ if(row.useCounts&&typeof row.useCounts==="object"&&!Array.isArray(row.useCounts)){
+  for(const [key,value] of Object.entries(row.useCounts)){const n=Math.floor(Number(value));if(key&&n>0)counts[String(key)]=n}
+ }else if(Number(row.useCount)>0)counts.base=Math.floor(Number(row.useCount));
+ food.useCounts=counts;
+ food.useCount=Object.values(counts).reduce((sum,n)=>sum+n,0);
+ food.lastAmount=normalizeMyFoodAmount(row.lastAmount);
+ food.createdAt=String(row.createdAt||"");
+ food.updatedAt=String(row.updatedAt||row.createdAt||"");
+ return food;
+}
+// Two copies of the same food: the newest definition wins; stars follow the newest
+// star change (a tie keeps the star); per-device use counters keep their maximum.
+function mergeMyFoodRecords(a,b){
+ const stampA=myFoodStamp(a.updatedAt),stampB=myFoodStamp(b.updatedAt);
+ const defWinner=stampA!==stampB?(stampA>stampB?a:b):(myFoodDefinitionKey(a)>=myFoodDefinitionKey(b)?a:b);
+ const aliasA=new Set(a.aliases||[]),aliasB=new Set(b.aliases||[]);
+ let keep;
+ if(a.id===b.id)keep=a.id;
+ else if(aliasA.has(b.id)&&!aliasB.has(a.id))keep=a.id;
+ else if(aliasB.has(a.id)&&!aliasA.has(b.id))keep=b.id;
+ else{const ca=myFoodStamp(a.createdAt)||Infinity,cb=myFoodStamp(b.createdAt)||Infinity;keep=ca!==cb?(ca<cb?a.id:b.id):(a.id<b.id?a.id:b.id)}
+ const starA=myFoodStamp(a.starredAt),starB=myFoodStamp(b.starredAt);
+ const starred=starA!==starB?(starA>starB?a.starred:b.starred):(a.starred||b.starred);
+ const counts={...a.useCounts};
+ for(const [key,n] of Object.entries(b.useCounts||{}))counts[key]=Math.max(counts[key]||0,n);
+ const usedA=myFoodStamp(a.lastUsed),usedB=myFoodStamp(b.lastUsed),usageWinner=usedB>usedA?b:a;
+ const created=[a.createdAt,b.createdAt].filter(myFoodStamp).sort()[0]||"";
+ const aliases=[...new Set([...(a.aliases||[]),...(b.aliases||[]),a.id,b.id])].filter(id=>id!==keep);
+ const merged={...myFoodDefinition(defWinner),id:keep,origin:defWinner.origin,starred,starredAt:starA>=starB?a.starredAt:b.starredAt,
+  lastUsed:usageWinner.lastUsed,useCounts:counts,useCount:Object.values(counts).reduce((sum,n)=>sum+n,0),lastAmount:usageWinner.lastAmount||a.lastAmount||b.lastAmount||null,
+  createdAt:created,updatedAt:defWinner.updatedAt};
+ if(aliases.length)merged.aliases=aliases;
+ return merged;
+}
+function sortMyFoods(list){
+ return list.sort((x,y)=>myFoodRecency(y)-myFoodRecency(x)||String(x.name).localeCompare(String(y.name))||String(x.id).localeCompare(String(y.id)));
+}
+// Over the cap, remove the least recently used foods that can be found again
+// (unstarred database or scan foods). Starred, custom and edited foods always stay,
+// and so does the food being added.
+function pruneMyFoods(list,limit=MY_FOODS_LIMIT,keepId=null){
+ if(list.length<=limit)return list;
+ const candidates=list.filter(food=>food.id!==keepId&&myFoodPrunable(food)).sort((x,y)=>myFoodRecency(x)-myFoodRecency(y)||(x.useCount-y.useCount)||String(x.id).localeCompare(String(y.id)));
+ const remove=new Set(candidates.slice(0,list.length-limit).map(food=>food.id));
+ return list.filter(food=>!remove.has(food.id));
+}
+// Merges copies of the list (two devices, a migration, a join) into one: matched by
+// id or former id, then by name and brand. Deleted foods stay deleted unless they were
+// used, starred or edited after the deletion. Merging never prunes: only adding a food
+// on this device applies the cap, so a merge or migration keeps every record.
+function mergeMyFoodLists(a,b=[],tombstones=[]){
+ const byId=new Map(),records=[];
+ const register=record=>{for(const id of [record.id,...(record.aliases||[])])byId.set(id,record)};
+ for(const raw of [...(Array.isArray(a)?a:[]),...(Array.isArray(b)?b:[])]){
+  const row=normalizeMyFood(raw);if(!row)continue;
+  const match=[row.id,...(row.aliases||[])].map(id=>byId.get(id)).find(Boolean);
+  if(!match){records.push(row);register(row);continue}
+  const merged=mergeMyFoodRecords(match,row);records[records.indexOf(match)]=merged;register(merged);
+ }
+ const byIdentity=new Map();
+ for(const record of records){
+  const key=myFoodIdentity(record);if(!key||key==="|")continue;
+  const old=byIdentity.get(key);byIdentity.set(key,old?mergeMyFoodRecords(old,record):record);
+ }
+ let list=[...byIdentity.values()];
+ const deleted=(tombstones||[]).filter(t=>t&&t.key===MY_FOODS_KEY&&(t.id!=null||t.identity));
+ if(deleted.length)list=list.filter(food=>{
+  const ids=new Set([food.id,...(food.aliases||[])]),identity=myFoodIdentity(food),alive=myFoodAliveStamp(food);
+  return !deleted.some(t=>(ids.has(String(t.id))||(t.identity&&t.identity===identity))&&myFoodStamp(t.deletedAt)>=alive);
+ });
+ return sortMyFoods(list);
+}
+// One-time migration of the former Saved foods and Recently logged lists. Every food
+// keeps its id (duplicates keep theirs as former ids), saved foods become starred, and
+// usage comes from this profile's own diary.
+function migrateLegacyFoodLists(savedRows,recentRows,diary=[],meals=[]){
+ const rows=[];
+ const parse=value=>{try{const v=typeof value==="string"?JSON.parse(value):value;return Array.isArray(v)?v:[]}catch{return []}};
+ for(const row of parse(savedRows))if(String(row?.name||"").trim())rows.push({row,saved:true});
+ for(const row of parse(recentRows))if(String(row?.name||"").trim())rows.push({row,saved:false});
+ for(const meal of parse(meals))for(const ingredient of Array.isArray(meal?.ingredients)?meal.ingredients:[]){
+  if(String(ingredient?.name||"").trim())rows.push({row:{...ingredient,id:"",createdAt:ingredient.createdAt||meal.createdAt||"",updatedAt:ingredient.updatedAt||meal.updatedAt||""},saved:false,ingredient:true});
+ }
+ const usage=new Map();
+ for(const entry of parse(diary)){
+  if(!entry||entry.source==="Saved meal"||entry.source==="Quick estimate")continue;
+  const key=foodIdentityKey(entry);if(!key||key==="|")continue;
+  const time=entry.timestamp||entry.updatedAt||(entry.date?entry.date+"T12:00:00.000Z":"");
+  const old=usage.get(key)||{count:0,time:"",entry:null};old.count++;
+  if(myFoodStamp(time)>=myFoodStamp(old.time)){old.time=time;old.entry=entry}
+  usage.set(key,old);
+ }
+ const groups=new Map();
+ for(const item of rows){const key=foodIdentityKey(item.row);if(!key||key==="|")continue;if(!groups.has(key))groups.set(key,[]);groups.get(key).push(item)}
+ const out=[];
+ for(const [key,items] of groups){
+  const stamp=item=>myFoodStamp(item.row.updatedAt)||myFoodStamp(item.row.lastUsed)||myFoodStamp(item.row.createdAt)||myFoodStamp(item.row.savedAt)||myFoodStamp(item.row.timestamp);
+  const newest=[...items].sort((x,y)=>stamp(y)-stamp(x))[0];
+  const saved=items.filter(item=>item.saved);
+  const idSource=(saved.length?[...saved].sort((x,y)=>stamp(y)-stamp(x))[0]:newest.ingredient?items.find(item=>item.row.id)||newest:newest);
+  const id=String(idSource.row.id||"")||myFoodNewId();
+  const aliases=[...new Set(items.map(item=>String(item.row.id||"")).filter(x=>x&&x!==id))];
+  const used=usage.get(key),entry=used?.entry;
+  const legacyUsed=items.map(item=>item.saved||item.ingredient?"":(item.row.lastUsed||item.row.updatedAt||item.row.timestamp||"")).filter(myFoodStamp).sort().pop()||"";
+  const created=items.map(item=>item.row.createdAt||item.row.savedAt||"").filter(myFoodStamp).sort()[0]||"";
+  const def=myFoodDefinition(newest.row);
+  out.push({...def,id,...(aliases.length?{aliases}:{}),origin:myFoodOriginForData(newest.row),
+   starred:saved.length>0,starredAt:saved.length?(created||""):"",
+   lastUsed:used?.time||legacyUsed,useCounts:used?{base:used.count}:{},
+   lastAmount:entry?{amount:Number(entry.portionAmount)||Number(entry.multiplier)||1,unit:entry.portionUnit||"serving",label:entry.portionLabel||"",multiplier:Number(entry.multiplier)||1}:null,
+   createdAt:created,updatedAt:newest.row.updatedAt||newest.row.createdAt||newest.row.lastUsed||""});
+ }
+ return out;
+}
+function legacyFoodListsPresent(storage){return LEGACY_FOOD_KEYS.slice(0,2).some(key=>storage[key]!=null)}
+function loadMyFoods(){
+ let rows=[];try{const s=JSON.parse(macroTrackIsolatedStorage.getItem(MY_FOODS_KEY)||"[]");if(Array.isArray(s))rows=s}catch{}
+ const legacy={};for(const key of LEGACY_FOOD_KEYS)legacy[key]=macroTrackIsolatedStorage.getItem(key);
+ if(legacyFoodListsPresent(legacy)){
+  rows=[...rows,...migrateLegacyFoodLists(legacy[LEGACY_FOOD_KEYS[0]],legacy[LEGACY_FOOD_KEYS[1]],macroTrackIsolatedStorage.getItem(STORAGE_KEY),macroTrackIsolatedStorage.getItem(MEALS_KEY))];
+  const merged=mergeMyFoodLists(rows);
+  try{macroTrackIsolatedStorage.setItem(MY_FOODS_KEY,JSON.stringify(merged));for(const key of LEGACY_FOOD_KEYS)macroTrackIsolatedStorage.removeItem(key)}catch{}
+  return merged;
+ }
+ try{macroTrackIsolatedStorage.removeItem(LEGACY_FOOD_KEYS[2])}catch{}
+ return mergeMyFoodLists(rows);
+}
+function myFoodById(id){const key=String(id??"");if(!key)return null;return myFoods.find(food=>food.id===key||(food.aliases||[]).includes(key))||null}
+function myFoodByIdentity(data){const key=myFoodIdentity(data);if(!key||key==="|")return null;return myFoods.find(food=>myFoodIdentity(food)===key)||null}
+function myFoodsDeviceKey(){try{return sharedInstallDeviceId()}catch{return "device"}}
+function replaceMyFood(record,previous=null){
+ const at=previous?myFoods.indexOf(previous):-1;
+ if(at>=0)myFoods[at]=record;else myFoods.unshift(record);
+ return record;
+}
+// Saves or updates a food's definition. `id` is the My foods record the editor was opened
+// from (a rename keeps it); otherwise the food is matched by name and brand. Usage stats
+// and the star are kept. A new food may push the list over the cap, which prunes it.
+function saveMyFoodDefinition(base,{id=null,origin="custom",definitionChanged=true,now=new Date().toISOString()}={}){
+ if(!String(base?.name||"").trim())return null;
+ const byId=id!=null?myFoodById(id):null,sameName=myFoodByIdentity(base);
+ const existing=byId||sameName;
+ if(!existing){
+  const record=normalizeMyFood({...myFoodDefinition(base),id:myFoodNewId(),origin,createdAt:now,updatedAt:now});
+  myFoods.unshift(record);myFoods=pruneMyFoods(sortMyFoods(myFoods),MY_FOODS_LIMIT,record.id);
+  return myFoodById(record.id);
+ }
+ let record=existing;
+ if(definitionChanged)record=normalizeMyFood({...existing,...myFoodDefinition(base),name:base.name,brand:base.brand||"",id:existing.id,origin,updatedAt:now});
+ replaceMyFood(record,existing);
+ // Renaming a food onto another food's name and brand joins the two records.
+ if(sameName&&byId&&sameName!==byId){
+  const joined=mergeMyFoodRecords(record,{...sameName,updatedAt:""});
+  myFoods=myFoods.filter(food=>food!==sameName);replaceMyFood(joined,record);record=joined;
+ }
+ return record;
+}
+function recordMyFoodUse(record,lastAmount=null,now=new Date().toISOString()){
+ if(!record)return null;
+ const device=myFoodsDeviceKey(),counts={...(record.useCounts||{})};counts[device]=(counts[device]||0)+1;
+ const updated={...record,lastUsed:now,useCounts:counts,useCount:Object.values(counts).reduce((sum,n)=>sum+n,0)};
+ const amount=normalizeMyFoodAmount(lastAmount);if(amount)updated.lastAmount=amount;
+ replaceMyFood(updated,record);myFoods=sortMyFoods(myFoods);
+ return updated;
+}
+function setMyFoodStarred(record,starred,now=new Date().toISOString()){
+ if(!record)return null;
+ const updated={...record,starred:Boolean(starred),starredAt:now};
+ replaceMyFood(updated,record);return updated;
+}
+function myFoodTombstoneProfile(){return typeof sharedWorkspaceState!=="undefined"&&sharedWorkspaceState&&typeof activeSharedProfile==="function"?activeSharedProfile():null}
+// Removes a food from My foods. Diary entries and meals keep their own copies.
+function removeMyFood(id,now=new Date().toISOString()){
+ const record=myFoodById(id);if(!record)return null;
+ myFoods=myFoods.filter(food=>food!==record);
+ const profile=myFoodTombstoneProfile();
+ if(profile){profile.tombstones=Array.isArray(profile.tombstones)?profile.tombstones:[];profile.tombstones.push({key:MY_FOODS_KEY,id:record.id,identity:myFoodIdentity(record),deletedAt:now})}
+ return record;
+}
+// Undo: the restored food is newer than its deletion, so a device that already
+// received the deletion takes it back on the next sync.
+function restoreMyFood(record,now=new Date().toISOString()){
+ if(!record)return null;
+ const profile=myFoodTombstoneProfile();
+ const mine=t=>t&&t.key===MY_FOODS_KEY&&String(t.id)===String(record.id);
+ const deletedAt=Math.max(0,...(profile?.tombstones||[]).filter(mine).map(t=>myFoodStamp(t.deletedAt)));
+ if(profile&&Array.isArray(profile.tombstones))profile.tombstones=profile.tombstones.filter(t=>!mine(t));
+ const restored={...record,updatedAt:new Date(Math.max(myFoodStamp(now),deletedAt+1)).toISOString()};
+ myFoods=mergeMyFoodLists(myFoods,[restored]);
+ return myFoodById(record.id);
+}
 function loadWeightEntries(){try{const s=JSON.parse(macroTrackIsolatedStorage.getItem(WEIGHT_KEY)||"[]");return Array.isArray(s)?s:[]}catch{return []}}
 function loadCycleEntries(){try{const s=JSON.parse(macroTrackIsolatedStorage.getItem(CYCLE_KEY)||"[]");return Array.isArray(s)?s:[]}catch{return []}}
-function loadMeals(){try{const s=JSON.parse(macroTrackIsolatedStorage.getItem(MEALS_KEY)||"[]");return Array.isArray(s)?s:[]}catch{return []}}
+function loadMeals(){let rows=[];try{const s=JSON.parse(macroTrackIsolatedStorage.getItem(MEALS_KEY)||"[]");if(Array.isArray(s))rows=s}catch{}return rows.map(normalizeMealRecipe)}
+// ---------------- MEAL FORMAT ----------------
+// Recipe (My meals, shared by both profiles): {id,name,description,servings,servingSizeGrams?,
+// ingredients,createdAt,updatedAt}. Each ingredient is a copy of a food (nutrients per one
+// serving of that food) with its own id and portion: multiplier (servings of that food),
+// portionLabel, portionUnit and portionAmount.
+// Logged meal (a diary entry with source "Saved meal"): the usual diary fields, mealId (the
+// recipe it came from) and `recipe`, its own copy of the recipe as eaten: {name,servings,
+// servingSizeGrams?,ingredients}. Its nutrient totals are always derived from that copy times
+// the servings eaten (`multiplier`). Editing the entry never changes the recipe unless the
+// user chooses "Save to recipe", and editing a recipe never changes logged meals.
+function mealIngredientNewId(){return "ing_"+(crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+Math.random().toString(36).slice(2))}
+// Gives every ingredient a unique id (deterministic, so two devices agree) and drops empty
+// slots. Idempotent; returns the same object when nothing changes.
+function normalizeMealRecipe(meal){
+ if(!meal||typeof meal!=="object"||Array.isArray(meal))return meal;
+ const source=Array.isArray(meal.ingredients)?meal.ingredients:[],seen=new Set();
+ let changed=!Array.isArray(meal.ingredients);
+ const ingredients=[];
+ source.forEach((row,index)=>{
+  if(!row||typeof row!=="object"||Array.isArray(row)){changed=true;return}
+  let id=row.id!=null?String(row.id):"";
+  if(!id||seen.has(id)){let n=0;do{id=`ing_${String(meal.id??"meal")}_${index}${n?"_"+n:""}`;n++}while(seen.has(id))}
+  seen.add(id);
+  if(id!==row.id){changed=true;ingredients.push({...row,id})}else ingredients.push(row);
+ });
+ return changed?{...meal,ingredients}:meal;
+}
+function mealRecipeSnapshot(meal){
+ const normal=normalizeMealRecipe(meal)||{};
+ const recipe={name:String(normal.name||""),servings:mealRecipeServings(normal),ingredients:JSON.parse(JSON.stringify(normal.ingredients||[]))};
+ const grams=Number(normal.servingSizeGrams);if(Number.isFinite(grams)&&grams>0&&grams<=10000)recipe.servingSizeGrams=grams;
+ return recipe;
+}
+function isLoggedMeal(entry){return Boolean(entry&&typeof entry==="object"&&entry.source===LOGGED_MEAL_SOURCE)}
+function loggedMealHasRecipe(entry){return Boolean(entry?.recipe&&typeof entry.recipe==="object"&&Array.isArray(entry.recipe.ingredients))}
+function loggedMealTotals(recipe,servings){const per=mealPerServingTotals(recipe);return Object.fromEntries(MEAL_NUTRIENTS.map(key=>[key,per[key]*servings]))}
+function loggedMealRecipeMatches(entry,recipe,servings){
+ if(!(recipe?.ingredients||[]).length)return false;
+ const totals=loggedMealTotals(recipe,servings);
+ return ["calories","protein","carbs","fat"].every(key=>Math.abs((Number(entry[key])||0)-totals[key])<=Math.max(.05,Math.abs(totals[key])*.001));
+}
+// A meal logged before entries kept their recipe: one ingredient holding exactly the logged
+// nutrients per serving eaten, so the entry's totals never change.
+function legacyLoggedMealRecipe(entry,servings){
+ const ingredient={id:`ing_${String(entry.id??"entry")}_logged`,name:String(entry.name||"Meal").trim()||"Meal",brand:"",serving:String(entry.serving||"1 meal serving"),source:"Logged meal",multiplier:1,portionLabel:"1 serving as logged",portionUnit:"serving",portionAmount:1};
+ for(const key of MEAL_NUTRIENTS)if(entry[key]!=null&&entry[key]!=="")ingredient[key]=(Number(entry[key])||0)/servings;
+ const grams=Number(entry.servingGrams);if(Number.isFinite(grams)&&grams>0)ingredient.servingGrams=grams;
+ if(Array.isArray(entry.unreported))ingredient.unreported=[...entry.unreported];
+ return {name:ingredient.name,servings:1,ingredients:[ingredient]};
+}
+// Gives each logged meal without a recipe copy its own: the saved recipe's ingredients when
+// they still reproduce the logged totals, otherwise one "as logged" ingredient. Only adds
+// `recipe`; every entry and every logged value is kept. Idempotent.
+function migrateLoggedMeals(entries,recipes=[]){
+ if(!Array.isArray(entries))return [];
+ const byId=new Map();for(const row of Array.isArray(recipes)?recipes:[])if(row&&row.id!=null)byId.set(String(row.id),row);
+ return entries.map(entry=>{
+  if(!isLoggedMeal(entry)||loggedMealHasRecipe(entry))return entry;
+  const servings=Number(entry.multiplier)>0?Number(entry.multiplier):1;
+  const saved=entry.mealId!=null?byId.get(String(entry.mealId)):null;
+  let recipe=saved?mealRecipeSnapshot(saved):null;
+  if(!recipe||!loggedMealRecipeMatches(entry,recipe,servings))recipe=legacyLoggedMealRecipe(entry,servings);
+  recipe.name=String(entry.name||recipe.name||"");
+  return {...entry,recipe};
+ });
+}
 function loadLoggingQualityEvents(){try{const s=JSON.parse(macroTrackIsolatedStorage.getItem(LOGGING_QUALITY_KEY)||"[]");return Array.isArray(s)?s:[]}catch{return []}}
 function defaultEnergyModelInputs(){
- return {schemaVersion:1,ageYears:null,heightCm:null,modelSexParameterization:null,physicalActivityLevel:null,initialBodyFatPercent:null,initialBodyFatMeasurementDate:null,measuredRestingMetabolicRateKcalPerDay:null,measuredRestingMetabolicRateDate:null,baselineCarbohydrateEnergyFraction:0.5,updatedAt:null};
+ return {schemaVersion:2,ageYears:null,heightCm:null,modelSexParameterization:null,initialBodyFatPercent:null,initialBodyFatMeasurementDate:null,measuredRestingMetabolicRateKcalPerDay:null,measuredRestingMetabolicRateDate:null,baselineCarbohydrateEnergyFraction:0.5,updatedAt:null};
 }
 function normalizeEnergyModelInputs(value){
  const base=defaultEnergyModelInputs();
- if(!value||typeof value!=="object"||Array.isArray(value)||value.schemaVersion!==1)return base;
+ value=upgradeEnergyModelInputs(value);
+ if(!value||typeof value!=="object"||Array.isArray(value)||value.schemaVersion!==2)return base;
  const numeric=(key)=>value[key]===null||value[key]===""||value[key]===undefined?null:(Number.isFinite(Number(value[key]))?Number(value[key]):null);
  const sex=value.modelSexParameterization==="male"||value.modelSexParameterization==="female"?value.modelSexParameterization:null;
  return {
-  schemaVersion:1,
+  schemaVersion:2,
   ageYears:numeric("ageYears"),
   heightCm:numeric("heightCm"),
   modelSexParameterization:sex,
-  physicalActivityLevel:numeric("physicalActivityLevel"),
   initialBodyFatPercent:numeric("initialBodyFatPercent"),
   initialBodyFatMeasurementDate:typeof value.initialBodyFatMeasurementDate==="string"&&value.initialBodyFatMeasurementDate?value.initialBodyFatMeasurementDate:null,
   measuredRestingMetabolicRateKcalPerDay:numeric("measuredRestingMetabolicRateKcalPerDay"),
@@ -270,10 +563,18 @@ function isEnergyModelCalendarDate(value){
  if(typeof value!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(value))return false;
  const d=new Date(value+"T12:00:00");return Number.isFinite(d.getTime())&&d.getFullYear()===Number(value.slice(0,4))&&d.getMonth()+1===Number(value.slice(5,7))&&d.getDate()===Number(value.slice(8,10));
 }
+// Schema 2 (maintenance estimator rebuild) dropped the physical-activity-level
+// setting, which no shown estimate used. Schema-1 values
+// are upgraded on load, restore and profile joining; every other field is kept.
+function upgradeEnergyModelInputs(value){
+ if(!value||typeof value!=="object"||Array.isArray(value)||value.schemaVersion!==1)return value;
+ const out={};for(const [key,item] of Object.entries(value))if(key!=="physicalActivityLevel")out[key]=item;
+ out.schemaVersion=2;return out;
+}
 function energyModelInputValidationErrors(config){
  const c=config&&typeof config==="object"&&!Array.isArray(config)?config:{};
  const errors=[],expectedKeys=Object.keys(defaultEnergyModelInputs());
- if(c.schemaVersion!==1)errors.push("Unsupported energy-model input schema.");
+ if(c.schemaVersion!==2)errors.push("Unsupported energy-model input schema.");
  if(Object.keys(c).length!==expectedKeys.length||expectedKeys.some(key=>!Object.prototype.hasOwnProperty.call(c,key)))errors.push("The model-input configuration is incomplete or contains unsupported fields.");
  const numeric=(key,label,min,max,integer=false)=>{
   const value=c[key];if(value===null||value===undefined||value==="")return;
@@ -282,7 +583,6 @@ function energyModelInputValidationErrors(config){
  numeric("ageYears","Age",18,120,true);
  numeric("heightCm","Height",100,250);
  if(c.modelSexParameterization!==null&&c.modelSexParameterization!==undefined&&!['male','female'].includes(c.modelSexParameterization))errors.push("Choose a supported model equation parameterization or leave it blank.");
- numeric("physicalActivityLevel","Physical activity level",1,4);
  numeric("initialBodyFatPercent","Initial body fat",0.1,75);
  const validModelDate=value=>value===null||value===undefined||isEnergyModelCalendarDate(value);
  if(!validModelDate(c.initialBodyFatMeasurementDate))errors.push("The initial body-fat measurement date must be a real YYYY-MM-DD date.");
@@ -295,28 +595,28 @@ function energyModelInputValidationErrors(config){
  return errors;
 }
 function energyModelInputsStorageIsValid(value){
+ value=upgradeEnergyModelInputs(value);
  if(!value||typeof value!=="object"||Array.isArray(value))return false;
  const expected=defaultEnergyModelInputs();
  if(Object.keys(value).length!==Object.keys(expected).length)return false;
  return energyModelInputValidationErrors(value).length===0;
 }
 function loadEnergyModelInputs(){
- try{const raw=macroTrackIsolatedStorage.getItem(ENERGY_MODEL_INPUTS_KEY);if(raw===null)return defaultEnergyModelInputs();const parsed=JSON.parse(raw);return energyModelInputValidationErrors(parsed).length===0?normalizeEnergyModelInputs(parsed):defaultEnergyModelInputs()}catch{return defaultEnergyModelInputs()}
+ try{
+  const raw=macroTrackIsolatedStorage.getItem(ENERGY_MODEL_INPUTS_KEY);if(raw===null)return defaultEnergyModelInputs();
+  const parsed=JSON.parse(raw),upgraded=upgradeEnergyModelInputs(parsed);
+  if(energyModelInputValidationErrors(upgraded).length)return defaultEnergyModelInputs();
+  if(upgraded!==parsed)macroTrackIsolatedStorage.setItem(ENERGY_MODEL_INPUTS_KEY,JSON.stringify(upgraded));
+  return normalizeEnergyModelInputs(upgraded);
+ }catch{return defaultEnergyModelInputs()}
 }
-function energyModelDynamicCalibrationInputsMissing(config){
+function energyModelProfileInputsMissing(config){
  const c=normalizeEnergyModelInputs(config),missing=[];
  if(c.ageYears===null)missing.push("age");
  if(c.heightCm===null)missing.push("height");
  if(!c.modelSexParameterization)missing.push("equation sex parameterization");
  return missing;
 }
-function energyModelForwardSimulationInputsMissing(config){
- const missing=energyModelDynamicCalibrationInputsMissing(config),c=normalizeEnergyModelInputs(config);
- if(c.physicalActivityLevel===null)missing.push("physical activity level");
- return missing;
-}
-// Backward-compatible name: the standalone Hall forward simulator still requires PAL.
-function energyModelRequiredInputsMissing(config){return energyModelForwardSimulationInputsMissing(config)}
 function hall2011ModelApplicabilityErrors(config,initialWeightKg){
  const c=normalizeEnergyModelInputs(config),errors=[];
  if(c.ageYears===null||c.heightCm===null||!c.modelSexParameterization)return ["Age, height and a supported model equation parameterization are required to assess model applicability."];
@@ -373,12 +673,13 @@ function hall2011InitialComposition(config,initialWeightKg){
  }
  return {fatMassKg,leanMassKg,glycogenKg,extracellularFluidL,bodyFatPercent,bodyFatSource};
 }
-function simulateHall2011AdultForward({modelInputs,initialWeightKg,initialWeightDate=null,dailyEnergyIntakeChangeKcal,dailySodiumChangeMg,dailyCarbohydrateEnergyFractions,integrationStepsPerDay=1}={}){
+function simulateHall2011AdultForward({modelInputs,physicalActivityLevel,initialWeightKg,initialWeightDate=null,dailyEnergyIntakeChangeKcal,dailySodiumChangeMg,dailyCarbohydrateEnergyFractions,integrationStepsPerDay=1}={}){
  const inputErrors=energyModelInputValidationErrors(modelInputs);
  if(inputErrors.length)throw new Error(inputErrors.join(" "));
  const config=normalizeEnergyModelInputs(modelInputs);
  if(inputErrors.length)throw new Error(inputErrors.join(" "));
- const missing=energyModelForwardSimulationInputsMissing(config);
+ const pal=Number(physicalActivityLevel);
+ const missing=energyModelProfileInputsMissing(config);if(!(Number.isFinite(pal)&&pal>=1&&pal<=4))missing.push("physical activity level");
  if(missing.length)throw new Error("Forward simulation unavailable. Missing profile inputs: "+missing.join(", ")+".");
  if(typeof initialWeightKg!=="number"||!Number.isFinite(initialWeightKg)||initialWeightKg<=0||initialWeightKg>500)throw new Error("Initial weight must be a finite value greater than 0 and no more than 500 kg.");
  const applicabilityErrors=hall2011ModelApplicabilityErrors(config,initialWeightKg);
@@ -402,13 +703,13 @@ function simulateHall2011AdultForward({modelInputs,initialWeightKg,initialWeight
  const etaF=c.etaF_KJPerKg*mj/1000,etaL=c.etaL_KJPerKg*mj/1000;
  const rmr=config.measuredRestingMetabolicRateKcalPerDay??hall2011MifflinRmrKcalPerDay(initialWeightKg,config.heightCm,config.ageYears,config.modelSexParameterization);
  if(!Number.isFinite(rmr)||rmr<=0)throw new Error("The initialized resting metabolic rate must be a positive finite value.");
- const baselineEnergyIntakeKcal=rmr*config.physicalActivityLevel;
+ const baselineEnergyIntakeKcal=rmr*pal;
  const baselineCarbohydrateEnergyKcal=baselineEnergyIntakeKcal*config.baselineCarbohydrateEnergyFraction;
  if(!Number.isFinite(baselineEnergyIntakeKcal)||baselineEnergyIntakeKcal<=0||baselineCarbohydrateEnergyKcal<=0)throw new Error("The baseline model energy inputs are invalid.");
  if(energyChanges.some(delta=>baselineEnergyIntakeKcal+delta<0))throw new Error("A daily energy-intake change makes modelled intake negative.");
  const initial=hall2011InitialComposition(config,initialWeightKg);
  const initialState=[initial.fatMassKg,initial.leanMassKg,initial.glycogenKg,initial.extracellularFluidL,0];
- const deltaActivity=((1-c.betaTEF)*config.physicalActivityLevel-1)*rmr/initialWeightKg;
+ const deltaActivity=((1-c.betaTEF)*pal-1)*rmr/initialWeightKg;
  const K=baselineEnergyIntakeKcal-gammaF*initial.fatMassKg-gammaL*initial.leanMassKg-deltaActivity*initialWeightKg;
  const C=c.initialFatPartitionReferenceKg*rhoL/rhoF;
  const kG=baselineCarbohydrateEnergyKcal/(c.initialGlycogenKg*c.initialGlycogenKg);
@@ -456,7 +757,7 @@ function simulateHall2011AdultForward({modelInputs,initialWeightKg,initialWeight
   units:{weight:"kg",energy:"kcal/day",sodium:"mg/day",fluid:"L"},
   // The baseline energy input is internal to the initial-condition calculation.
   // It is intentionally not exposed as a maintenance or TDEE result in Phase C.
-  initialization:{initialWeightKg,restingMetabolicRateKcalPerDay:rmr,initialBodyFatPercent:initial.bodyFatPercent,initialBodyFatSource:initial.bodyFatSource,initialExtracellularFluidL:initial.extracellularFluidL,baselineCarbohydrateEnergyFraction:config.baselineCarbohydrateEnergyFraction,physicalActivityLevel:config.physicalActivityLevel},
+  initialization:{initialWeightKg,restingMetabolicRateKcalPerDay:rmr,initialBodyFatPercent:initial.bodyFatPercent,initialBodyFatSource:initial.bodyFatSource,initialExtracellularFluidL:initial.extracellularFluidL,baselineCarbohydrateEnergyFraction:config.baselineCarbohydrateEnergyFraction,physicalActivityLevel:pal},
   integrationStepsPerDay,trajectory
  };
 }
@@ -508,7 +809,7 @@ function cardioDateMark(date){
 }
 function workoutDateIndicator(date){const workout=workoutForDate(date);if(!workout?.type)return "";return `<span class="home-workout-indicator" title="${escapeHTML(workout.type.name)}">${workoutIconMarkup(workout.type.icon)}</span>`}
 function refreshWorkoutCalendarIndicators(){renderHomeWeekStrip();const panel=document.getElementById("homeMonthCalendar");if(panel&&!panel.classList.contains("hidden"))renderHomeMonthCalendar()}
-function persist(){try{macroTrackIsolatedStorage.setItem(STORAGE_KEY,JSON.stringify(foods));macroTrackIsolatedStorage.setItem(GOAL_KEY,JSON.stringify(goals));macroTrackIsolatedStorage.setItem("macrotrack_saved_foods_v1",JSON.stringify(savedFoods));macroTrackIsolatedStorage.setItem("macrotrack_recent_foods_v1",JSON.stringify(recentFoods));macroTrackIsolatedStorage.setItem(WEIGHT_KEY,JSON.stringify(weightEntries));macroTrackIsolatedStorage.setItem(CYCLE_KEY,JSON.stringify(cycleEntries));macroTrackIsolatedStorage.setItem(MEALS_KEY,JSON.stringify(meals));macroTrackIsolatedStorage.setItem(WORKOUT_TYPES_KEY,JSON.stringify(workoutTypes));macroTrackIsolatedStorage.setItem(WORKOUT_ENTRIES_KEY,JSON.stringify(workoutEntries));macroTrackIsolatedStorage.setItem(LOGGING_QUALITY_KEY,JSON.stringify(loggingQualityEvents));macroTrackIsolatedStorage.setItem(ENERGY_MODEL_INPUTS_KEY,JSON.stringify(energyModelInputs));scheduleCloudBackup()}catch(e){recordDiagnostic("storage_write_failed");showToast("Storage full. Export your data.")}}
+function persist(){try{macroTrackIsolatedStorage.setItem(STORAGE_KEY,JSON.stringify(foods));macroTrackIsolatedStorage.setItem(GOAL_KEY,JSON.stringify(goals));macroTrackIsolatedStorage.setItem(MY_FOODS_KEY,JSON.stringify(myFoods));macroTrackIsolatedStorage.setItem(WEIGHT_KEY,JSON.stringify(weightEntries));macroTrackIsolatedStorage.setItem(CYCLE_KEY,JSON.stringify(cycleEntries));macroTrackIsolatedStorage.setItem(MEALS_KEY,JSON.stringify(meals));macroTrackIsolatedStorage.setItem(WORKOUT_TYPES_KEY,JSON.stringify(workoutTypes));macroTrackIsolatedStorage.setItem(WORKOUT_ENTRIES_KEY,JSON.stringify(workoutEntries));macroTrackIsolatedStorage.setItem(LOGGING_QUALITY_KEY,JSON.stringify(loggingQualityEvents));macroTrackIsolatedStorage.setItem(ENERGY_MODEL_INPUTS_KEY,JSON.stringify(energyModelInputs));scheduleCloudBackup()}catch(e){recordDiagnostic("storage_write_failed");showToast("Storage full. Export your data.")}}
 function number(id){return Math.max(0,parseFloat(document.getElementById(id).value)||0)}
 function fmt(n){return Number(n||0).toLocaleString(undefined,{maximumFractionDigits:1})}
 function fmtWhole(n){return Math.round(Number(n)||0).toLocaleString()}
@@ -545,11 +846,18 @@ SCANNED_NUTRITION_FIELD_IDS.forEach(id=>{
 function fmtDashboard(n){return fmtWhole(n)}
 // Toasts: a small pill at the top that wraps long text, stays longer for longer messages and
 // dismisses on tap. Routine confirmations of something already visible on screen are not toasted.
-function showToast(msg){
+// A toast may carry one action (such as Undo); it then stays up a little longer.
+function showToast(msg,options={}){
  const el=document.getElementById("toast");if(!el)return;const text=String(msg??"").trim();if(!text)return;
  el.textContent=text;el.classList.remove("hidden");clearTimeout(toastTimer);
  if(!el.dataset.dismissBound){el.dataset.dismissBound="1";el.addEventListener("click",()=>{clearTimeout(toastTimer);el.classList.add("hidden")})}
- toastTimer=setTimeout(()=>el.classList.add("hidden"),Math.min(5000,Math.max(1900,900+text.length*38)));
+ const action=options&&options.actionLabel&&typeof options.onAction==="function";
+ if(action){
+  const button=document.createElement("button");button.type="button";button.className="toast-action";button.textContent=options.actionLabel;
+  button.addEventListener("click",event=>{event.stopPropagation();clearTimeout(toastTimer);el.classList.add("hidden");options.onAction();});
+  el.appendChild(button);
+ }
+ toastTimer=setTimeout(()=>el.classList.add("hidden"),action?7000:Math.min(5000,Math.max(1900,900+text.length*38)));
 }
 
 const HOME_WEEKDAY_SHORT_LABELS=["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
@@ -1116,7 +1424,7 @@ function runHomeAction(action){
  closeHomeActionMenu({restoreFocus:false,immediate:true});
  switch(action){
   case "quickAdd":openQuickEstimate();break;
-  case "browseFoods":openFoodBrowse("all");break;
+  case "browseFoods":openMyFoodsScreen();break;
   case "scanLabel":document.getElementById("photoInput")?.click();break;
   case "logMeal":openMealsScreen();break;
   case "logWorkout":openWorkoutScreen();break;
@@ -1127,29 +1435,28 @@ function runHomeAction(action){
 }
 // Macro mix bar: each macro's share of energy (4/4/9 kcal per g), in the app's macro colours.
 function foodMacroBarMarkup(food){
- if(["carbs","fat","protein"].some(key=>Array.isArray(food?.unreported)&&food.unreported.includes(key)))return "";
  const energy={carbs:Math.max(0,Number(food?.carbs)||0)*4,fat:Math.max(0,Number(food?.fat)||0)*9,protein:Math.max(0,Number(food?.protein)||0)*4},t=energy.carbs+energy.fat+energy.protein;if(!(t>0))return "";
  const seg=key=>energy[key]>0?`<i style="flex:${(energy[key]/t).toFixed(3)};background:var(--macro-${key}-color)"></i>`:"";
  return `<span class="food-macro-bar" aria-hidden="true">${MACRO_DISPLAY_ORDER.map(seg).join("")}</span>`;
 }
 function foodRelativeDay(iso){const t=Date.parse(iso||"");if(!t)return "";const d=dayDifference(dateString(new Date(t)),today());return d<=0?"Today":d===1?"Yesterday":d<7?`${d} days ago`:formatShortDate(dateString(new Date(t)))}
-// Quick Log "Recently logged": the four most recently used foods. Tapping one opens the
-// food editor with the last amount logged for it, so nothing is logged without review.
+// What a My foods row shows: the last logged amount and its nutrition, or one serving
+// for a food that was saved but never logged.
+function myFoodShownPortion(food){
+ const last=food?.lastAmount,factor=last?.multiplier>0?last.multiplier:1;
+ const scaled={...food};for(const key of ["calories","protein","carbs","fat"])scaled[key]=(Number(food?.[key])||0)*(last?factor:1);
+ return {label:last?(last.label||`${fmt(last.amount)} ${last.unit==="serving"?(last.amount===1?"serving":"servings"):last.unit}`):(food?.serving||"1 serving"),nutrition:scaled,logged:Boolean(last)};
+}
+// Quick Log "Recently logged": My foods in order of last use. Tapping one opens the
+// log screen at the amount last logged, so nothing is logged without review.
 let quickLogRecentItems=[],quickLogRecentLimit=12,quickLogRecentHasMore=false;
 function quickLogRecentCandidates(limit=12){
- const latestByIdentity=new Map();
- for(const entry of foods){
-  const key=foodIdentityKey(entry);if(!key||key==="|")continue;
-  const time=diaryEntryTimestamp(entry),old=latestByIdentity.get(key);
-  if(!old||time>=old.time)latestByIdentity.set(key,{entry,time});
- }
- const seen=new Set(),items=[];
- const ordered=[...recentFoods].sort((a,b)=>(Date.parse(b.lastUsed||b.updatedAt||b.createdAt||0)||0)-(Date.parse(a.lastUsed||a.updatedAt||a.createdAt||0)||0));
- for(const food of ordered){
-  const key=foodIdentityKey(food);if(!String(food?.name||"").trim()||seen.has(key))continue;seen.add(key);
-  const last=latestByIdentity.get(key)?.entry;
+ const items=[];
+ for(const food of myFoods){
+  if(!myFoodStamp(food.lastUsed))continue;
   if(items.length>=limit){items.hasMore=true;break}
-  items.push({food,last,calories:last?Number(last.calories)||0:Number(food.calories)||0,detail:last?(last.portionLabel||""):(food.serving||"1 serving"),when:food.lastUsed||last?.timestamp||""});
+  const shown=myFoodShownPortion(food);
+  items.push({food,shown,calories:shown.nutrition.calories,detail:shown.logged?shown.label:(food.serving||"1 serving"),when:food.lastUsed});
  }
  return items;
 }
@@ -1159,17 +1466,17 @@ function renderQuickLogRecent(options={}){
  const scroll=list.scrollLeft;quickLogRecentItems=quickLogRecentCandidates(quickLogRecentLimit);quickLogRecentHasMore=!!quickLogRecentItems.hasMore;
  section.classList.toggle("hidden",!quickLogRecentItems.length);
  list.innerHTML=quickLogRecentItems.map((item,index)=>{
-  const name=String(item.food.name||"").trim(),source=item.last||item.food,brand=String(item.food.brand||item.last?.brand||"").trim();
-  return `<button type="button" class="quick-log-recent-card" onclick="openQuickLogRecent(${index})" aria-label="Log ${escapeHTML(name)}${brand?`, ${escapeHTML(brand)}`:""}: review amount, last ${fmtWhole(item.calories)} kcal"><span class="quick-log-recent-top"><span class="quick-log-recent-title"><span class="quick-log-recent-name">${escapeHTML(name)}</span>${brand?`<span class="quick-log-recent-brand">${escapeHTML(brand)}</span>`:""}</span><span class="quick-log-recent-plus" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M6 2v8M2 6h8"/></svg></span></span><span class="quick-log-recent-kcal"><strong>${fmtWhole(item.calories)}</strong> kcal${item.detail?` · ${escapeHTML(item.detail)}`:""}</span>${foodMacroBarMarkup(source)}</button>`;
+  const name=String(item.food.name||"").trim(),brand=String(item.food.brand||"").trim();
+  return `<div class="quick-log-recent-item"><button type="button" class="quick-log-recent-card" onclick="openQuickLogRecent(${index})" aria-label="Log ${escapeHTML(name)}${brand?`, ${escapeHTML(brand)}`:""}: review amount, last ${fmtWhole(item.calories)} kcal"><span class="quick-log-recent-top"><span class="quick-log-recent-title"><span class="quick-log-recent-name">${escapeHTML(name)}</span>${brand?`<span class="quick-log-recent-brand">${escapeHTML(brand)}</span>`:""}</span><span class="quick-log-recent-icons" aria-hidden="true"><span class="quick-log-recent-plus"><svg viewBox="0 0 12 12"><path d="M6 2v8M2 6h8"/></svg></span></span></span><span class="quick-log-recent-kcal"><strong>${fmtWhole(item.calories)}</strong> kcal${item.detail?` · ${escapeHTML(item.detail)}`:""}</span>${foodMacroBarMarkup(item.shown.nutrition)}</button></div>`;
  }).join("")+(quickLogRecentHasMore?'<div class="quick-log-recent-more" aria-hidden="true"><span>Keep scrolling for more</span></div>':"");
  if(options.keepLimit)list.scrollLeft=scroll;
 }
-// Scrolling to the end of Recently logged loads the next 12, up to RECENT_FOODS_LIMIT.
+// Scrolling to the end of Recently logged loads the next 12.
 document.getElementById("quickLogRecentList")?.addEventListener("scroll",event=>{
  const list=event.currentTarget;if(!quickLogRecentHasMore||list.scrollLeft+list.clientWidth<list.scrollWidth-60)return;
  quickLogRecentLimit+=12;renderQuickLogRecent({keepLimit:true});
 },{passive:true});
-function openQuickLogRecent(index){const item=quickLogRecentItems[index];if(item)openRecentFoodEntry(item.food)}
+function openQuickLogRecent(index){const item=quickLogRecentItems[index];if(item)openMyFood(item.food.id)}
 function openQuickLogSearch(opener){
  openQuickLog(opener);
  const input=document.getElementById("foodSearchInput");
@@ -1483,8 +1790,8 @@ function markNewDiaryRows(entries){
   list?.querySelectorAll(".food-swipe-item[data-food-id]").forEach(row=>{if(!previous.ids.has(row.dataset.foodId))row.classList.add("is-new-entry")});
  }
 }
-function renderHomeDateDashboard(options={}){renderDate(options);renderHomeDashboardSummary();renderFoods()}
-function render(){renderDate();renderHomeDashboardSummary();renderFoods();renderSavedFoods();renderFoodSearch();renderMeals();updateAnalyticsProfileUI();applyActivityTrackingSetting();refreshActivityCheckinChip()}
+function renderHomeDateDashboard(options={}){renderDate(options);renderHomeDashboardSummary();renderFoods();refreshActivityCheckinChip()}
+function render(){renderDate();renderHomeDashboardSummary();renderFoods();renderMyFoodViews();renderFoodSearch();renderMeals();updateAnalyticsProfileUI();applyActivityTrackingSetting();refreshActivityCheckinChip()}
 function escapeHTML(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function renderFoods(){
  const entries=sortDiaryEntriesNewestFirst(dailyFoods()),countLabel=entries.length+(entries.length===1?" entry":" entries");
@@ -1778,7 +2085,9 @@ function setLoggingFlagReviewed(button){
  if(!flag)return;
  if(getLoggingFlagReviewState(selectedDate,flag)===reviewed)return;
  if(!appendLoggingQualityEvent(selectedDate,"flag_review",{flagKey:flag.key,flagCode:flag.code,ruleVersion:flag.ruleVersion,reviewed})){showToast("The review decision could not be saved.");return;}
+ const inBubble=!!button.closest?.("#homeReviewBubble");
  renderLoggingQuality();
+ if(inBubble)(document.querySelector(`#homeReviewBubble .home-review-ack[data-flag-key="${CSS.escape(flagKey)}"]`)||document.querySelector("#homeReviewBubble .home-review-ack")||document.getElementById("homeDayStatusPill"))?.focus({preventScroll:true});
 }
 function openLoggingQualityEntry(button){const id=String(button?.dataset?.entryId||"");if(id)editDiaryFood(id)}
 function loggingQualityMarkup(prefix,date){
@@ -1789,15 +2098,53 @@ function loggingQualityMarkup(prefix,date){
   const entryActions=flag.entryIds?.length===1?`<button type="button" class="logging-quality-action" data-entry-id="${escapeHTML(flag.entryIds[0])}" onclick="openLoggingQualityEntry(this)">Inspect entry</button>`:"";
   return `<div class="logging-quality-flag ${flag.severity==="hard"?"logging-quality-flag-hard":""}"><div class="flex items-center justify-between gap-2"><span class="text-xs font-semibold">${escapeHTML(flag.title)}</span><span class="text-[10px] muted">${flag.severity==="hard"?"Data issue":"Review"}</span></div><p class="logging-quality-note">${escapeHTML(flag.message)}</p><div class="logging-quality-flag-actions">${entryActions}<button type="button" class="logging-quality-action" data-flag-key="${escapeHTML(flag.key)}" data-reviewed="${flag.reviewed?"true":"false"}" onclick="setLoggingFlagReviewed(this)">${flag.reviewed?"Review again":"Acknowledge"}</button></div></div>`;
  }).join("");
- const globalMarkup=global.total?`<div class="logging-quality-flag logging-quality-flag-hard"><span class="text-xs font-semibold">Profile-wide integrity issues</span><p class="logging-quality-note">${global.invalidDates} record(s) have an invalid or missing date; ${global.duplicateIds} record(s) share a duplicate identifier. Invalid dates cannot be assigned reliably, and reused identifiers can affect shared synchronization. Original records are retained.</p></div>`:"";
+ const globalMarkup=global.total?`<div class="logging-quality-flag logging-quality-flag-hard"><span class="text-xs font-semibold">Some records need fixing</span><p class="logging-quality-note">${global.invalidDates} with a missing or invalid date. ${global.duplicateIds} sharing an ID with another record.</p><p class="logging-quality-note">Nothing was deleted. Shared sync can misbehave until they're fixed.</p></div>`:"";
  const reviewMarkup=flags.length||global.total?`<details class="logging-quality-review"><summary>Review data quality</summary>${flagMarkup}${globalMarkup}</details>`:`<p class="logging-quality-note">No automated review flags for this date.</p>`;
- const includeNote=decisionInfo.stale?`Previous decision needs review. ${decisionInfo.reason}`:decision==="include"?"Marked for possible future calibration; a later estimator must recheck current data quality and period coverage.":decision==="exclude"?"Explicitly excluded from future calibration. You can change this decision.":completeness!=="complete"?"Mark the day Complete before selecting Include.":hardIssue?"Resolve diary integrity issues before selecting Include.":"No calibration decision yet. A future estimator must perform its own completeness and data-sufficiency checks.";
- const syncCompatibility=sharedWorkspaceState?`<details class="logging-quality-review"><summary>Shared-device compatibility</summary><p class="logging-quality-note">Update every device connected to this shared profile to MacroTrack 2.17.96 or later. Older builds may omit newly introduced profile metadata when saving shared state. This app cannot verify the version running on another device.</p></details>`:"";
- return `<section class="logging-quality-panel" aria-label="Daily logging quality"><div class="logging-quality-fields"><label class="logging-quality-field" for="${prefix}LoggingCompleteness">Logging completeness<select id="${prefix}LoggingCompleteness" class="field logging-quality-select" onchange="setLoggingCompleteness(this.value)">${options}</select></label><label class="logging-quality-field" for="${prefix}CalibrationDecision">Future calibration<select id="${prefix}CalibrationDecision" class="field logging-quality-select" onchange="setLoggingCalibrationDecision(this.value)">${decisionOptions}</select></label></div><p class="logging-quality-note">Complete means you believe all relevant intake is recorded; Partial means you know some intake is missing; Not confirmed means you have not assessed the day. Logging food marks a day Partial until you mark it Complete. Complete does not verify portion accuracy or rule out consistent under-/over-logging.</p><p class="logging-quality-note">${escapeHTML(includeNote)}</p>${reviewMarkup}${syncCompatibility}</section>`;
+ // Plain-language copy: one short line per idea, with the detail behind ⓘ tips.
+ const staleReason=String(decisionInfo.reason||"").replace("The logging-quality rules changed after this decision.","The app's checks were updated since then.").replace("Diary entries changed after this decision.","Food on this day changed since then.").replace("Unresolved diary integrity issues prevent inclusion.","Some records need fixing first.");
+ const includeNote=decisionInfo.stale?`Previous decision needs review: choose again. ${staleReason}`:decision==="include"?"Included. Estimates will still check the day before using it.":decision==="exclude"?"Excluded. Maintenance estimates will leave this day out.":completeness!=="complete"?"No choice yet. Mark the day Complete to choose Include.":hardIssue?"No choice yet. Fix the records below to choose Include.":"No choice yet. Estimates use the day only if it passes their checks.";
+ const tip=(label,body)=>`<details class="info-tip info-tip-right"><summary aria-label="${label}" title="Information">i</summary><div class="info-tip-popover">${body}</div></details>`;
+ const completenessTip=tip("About logging completeness","Logging food marks a day Partial until you mark it Complete. Complete is your own judgment. It doesn't check portion sizes or catch a habit of logging too little or too much.");
+ const calibrationTip=tip("About future calibration","These choices tell MacroTrack's maintenance-calorie estimates which days to trust.<br><br><strong>Default:</strong> no choice. A day counts only if it passes the estimate's own checks.<br><strong>Include:</strong> you vouch for a Complete day. It's still checked before use.<br><strong>Exclude:</strong> leave the day out, for example a sick day or a holiday.<br><br>Your food diary never changes, and you can switch back anytime. If the day's food changes later, you'll be asked to choose again.");
+ const syncCompatibility=sharedWorkspaceState?`<details class="logging-quality-review"><summary>Shared-device compatibility</summary><p class="logging-quality-note">Update every device on this shared profile to MacroTrack 2.17.96 or later.</p><p class="logging-quality-note">Older versions can drop newer profile details when they save. This app can't see other devices' versions.</p></details>`:"";
+ const legend=`<ul class="logging-quality-legend"><li><strong>Complete</strong> means you logged everything you ate.</li><li><strong>Partial</strong> means you know something is missing.</li><li><strong>Not confirmed</strong> means you haven't checked yet.</li></ul>`;
+ return `<section class="logging-quality-panel" aria-label="Daily logging quality"><div class="logging-quality-fields"><div class="logging-quality-field"><span class="logging-quality-field-label"><label for="${prefix}LoggingCompleteness">Logging completeness</label>${completenessTip}</span><select id="${prefix}LoggingCompleteness" class="field logging-quality-select" onchange="setLoggingCompleteness(this.value)">${options}</select></div><div class="logging-quality-field"><span class="logging-quality-field-label"><label for="${prefix}CalibrationDecision">Future calibration</label>${calibrationTip}</span><select id="${prefix}CalibrationDecision" class="field logging-quality-select" onchange="setLoggingCalibrationDecision(this.value)">${decisionOptions}</select></div></div>${legend}<p class="logging-quality-note logging-quality-decision-note">${escapeHTML(includeNote)}</p>${reviewMarkup}${syncCompatibility}</section>`;
 }
 // 2.18.18: Home shows the day status as one tappable pill at the top left of the summary card
 // (DEC-042). The full logging-quality panel, review flags and the maintenance-estimate decision
-// live in the expanded diary; a Review chip beside the pill links there when something needs attention.
+// live in the expanded diary. When something needs attention a Review chip sits beside the pill;
+// tapping it opens a bubble listing each item with its Acknowledge button. The bubble stays open
+// while the person scrolls or taps inside it and closes on a tap outside it.
+let homeReviewBubbleOpen=false,homeReviewBubbleDate=null;
+function homeReviewBubbleMarkup(date,flags,global,info){
+ const items=flags.map(flag=>{
+  const inspect=flag.entryIds?.length===1?`<button type="button" class="logging-quality-action" data-entry-id="${escapeHTML(flag.entryIds[0])}" onclick="openLoggingQualityEntry(this)">Inspect entry</button>`:"";
+  return `<li class="home-review-item${flag.severity==="hard"?" is-hard":""}${flag.reviewed?" is-reviewed":""}"><div class="home-review-item-head"><span class="home-review-item-title">${escapeHTML(flag.title)}</span>${flag.reviewed?'<span class="home-review-item-done">Acknowledged</span>':""}</div><p class="home-review-item-note">${escapeHTML(flag.message)}</p><div class="home-review-item-actions">${inspect}<button type="button" class="home-review-ack${flag.reviewed?" is-undo":""}" data-flag-key="${escapeHTML(flag.key)}" data-reviewed="${flag.reviewed?"true":"false"}" onclick="setLoggingFlagReviewed(this)">${flag.reviewed?"Undo":"Acknowledge"}</button></div></li>`;
+ });
+ if(info.stale)items.push(`<li class="home-review-item"><div class="home-review-item-head"><span class="home-review-item-title">Calibration choice needs a fresh look</span></div><p class="home-review-item-note">This day changed after you chose Include or Exclude. Choose again in the food diary.</p><div class="home-review-item-actions"><button type="button" class="logging-quality-action" onclick="closeHomeReviewBubble();openFoodDiaryScreen()">Open food diary</button></div></li>`);
+ if(global.total)items.push(`<li class="home-review-item is-hard"><div class="home-review-item-head"><span class="home-review-item-title">Records need fixing</span></div><p class="home-review-item-note">${global.invalidDates} with a missing or invalid date, ${global.duplicateIds} sharing an ID. Nothing was deleted.</p></li>`);
+ const open=flags.filter(flag=>!flag.reviewed).length;
+ const heading=open?`${open} ${open===1?"item":"items"} to review`:"Needs attention";
+ return `<div id="homeReviewBubble" class="home-review-bubble" role="dialog" aria-label="Items to review for this day" onclick="event.stopPropagation()" onkeydown="event.stopPropagation();if(event.key==='Escape')closeHomeReviewBubble(true)"><div class="home-review-bubble-head"><strong>${heading}</strong><button type="button" class="logging-quality-action" onclick="closeHomeReviewBubble();openFoodDiaryScreen()">Food diary</button></div><ul class="home-review-list">${items.join("")}</ul></div>`;
+}
+function toggleHomeReviewBubble(event){
+ event?.stopPropagation();
+ homeReviewBubbleOpen=!homeReviewBubbleOpen;homeReviewBubbleDate=selectedDate;renderLoggingQuality();
+ if(homeReviewBubbleOpen)document.querySelector("#homeReviewBubble .home-review-ack,#homeReviewBubble button")?.focus({preventScroll:true});
+}
+function closeHomeReviewBubble(restoreFocus=false){
+ if(!homeReviewBubbleOpen)return;homeReviewBubbleOpen=false;renderLoggingQuality();
+ if(restoreFocus)document.querySelector("#homeDayStatus .home-day-status-review")?.focus({preventScroll:true});
+}
+// A tap anywhere outside the bubble and its chip closes it; scrolling never does.
+document.addEventListener("pointerdown",event=>{
+ if(!homeReviewBubbleOpen)return;
+ const target=event.target instanceof Element?event.target:null;
+ if(target?.closest("#homeReviewBubble,#homeDayStatus .home-day-status-review"))return;
+ // Dialogs opened from the bubble (Inspect entry) sit above it; taps there leave it alone.
+ if(target?.closest(".modal:not(.hidden),.detail-screen:not(.hidden)"))return;
+ closeHomeReviewBubble();
+},true);
 function homeDayStatusPillMarkup(date){
  const completeness=getLoggingCompleteness(date),info=getLoggingCalibrationDecisionInfo(date),flags=getLoggingQualityFlags(date),global=getLoggingGlobalIntegrityIssues();
  const hardIssue=flags.some(flag=>flag.severity==="hard")||global.total>0,attention=!!info.stale||hardIssue||flags.some(flag=>!flag.reviewed);
@@ -1805,8 +2152,9 @@ function homeDayStatusPillMarkup(date){
  const next=completeness==="complete"?(hasFood?"Partial":"Not confirmed"):"Complete";
  const hint=future?"Day status can be set from the day itself.":`Tap to mark ${next}.`;
  const pill=`<button type="button" id="homeDayStatusPill" class="home-day-status-pill" data-status="${completeness}" aria-label="Day status: ${label}. ${hint}"${future?' aria-disabled="true"':""} onclick="cycleHomeDayStatus(event)" onkeydown="event.stopPropagation()"><span class="home-day-status-dot" aria-hidden="true"></span><span class="home-day-status-label">${label}</span></button>`;
- const review=attention?`<button type="button" class="home-day-status-review${hardIssue?" is-hard":""}" aria-label="Review logging quality for this day" onclick="event.stopPropagation();openFoodDiaryScreen()" onkeydown="event.stopPropagation()">${hardIssue?"Data issue":"Review"}</button>`:"";
- return pill+review;
+ if(!attention||homeReviewBubbleDate!==date)homeReviewBubbleOpen=false;
+ const review=attention?`<button type="button" class="home-day-status-review${hardIssue?" is-hard":""}" aria-label="${hardIssue?"Data issue":"Review"}: show what needs review for this day" aria-haspopup="dialog" aria-expanded="${homeReviewBubbleOpen}" onclick="toggleHomeReviewBubble(event)" onkeydown="event.stopPropagation()">${hardIssue?"Data issue":"Review"}</button>`:"";
+ return pill+review+(homeReviewBubbleOpen?homeReviewBubbleMarkup(date,flags,global,info):"");
 }
 // "Panel below the food diary" placement: one status line that expands to the full panel
 // (the 2.18.17 layout). It opens by itself when a decision needs review or a data issue
@@ -1864,43 +2212,65 @@ function closeFoodDiaryScreen(){
  if(screen)screen.classList.add("hidden");
 }
 
-function savedFoodCollectionRow(f,index,scope="home"){
- const isRecipe=!!f._recipeIngredient,foodId=escapeHTML(encodeURIComponent(String(f.id??"")));
- const addAttrs=scope==="library"
-  ?`data-library-action="add-saved" data-saved-food-id="${foodId}"`
-  :`data-saved-action="add" data-saved-food-id="${foodId}"`;
- const editAttrs=scope==="library"
-  ?`data-library-action="edit-saved" data-saved-food-id="${foodId}"`
-  :`data-saved-action="edit" data-saved-food-id="${foodId}"`;
- const content=`<div class="food-row food-saved-row flex justify-between items-center gap-3"><div class="min-w-0 flex-1"><div class="food-title-line"><span class="font-semibold text-sm">${escapeHTML(f.name||"Unnamed food")}</span>${f.brand?`<span class="food-brand-inline">· ${escapeHTML(f.brand)}</span>`:""}</div><div class="text-xs muted mt-1">${fmtWhole(f.calories)} kcal · ${macroInlineMarkup(f)}</div></div><div class="flex items-center gap-2 shrink-0"><button type="button" class="primary px-3 py-2 text-xs" ${addAttrs}>Log</button><button type="button" class="secondary px-3 py-2 text-xs" ${editAttrs}>Edit</button></div></div>`;
- if(scope==="home"||scope==="library"){
-  const quick=`<div class="food-row food-saved-row ql-food-card"><div class="ql-food-main"><div class="food-title-line"><span class="ql-food-name">${escapeHTML(f.name||"Unnamed food")}</span>${f.brand?`<span class="food-brand-inline">· ${escapeHTML(f.brand)}</span>`:""}</div><div class="ql-food-meta"><strong>${fmtWhole(f.calories)}</strong> kcal${f.serving?` · ${escapeHTML(f.serving)}`:""} · ${macroInlineMarkup(f,{unit:""})}</div>${foodMacroBarMarkup(f)}</div><div class="ql-food-actions"><button type="button" class="ql-log-button" ${addAttrs} aria-label="Log ${escapeHTML(f.name||"food")}">Log</button><button type="button" class="ql-edit-button" ${editAttrs} aria-label="Edit ${escapeHTML(f.name||"food")}">Edit</button></div></div>`;
-  return foodSwipeRow(f,isRecipe?"recipe":"saved",quick,false);
+// ---------------- MY FOODS: rows, star, delete with Undo ----------------
+const MY_FOOD_STAR_ICON='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg>';
+function myFoodStarButtonMarkup(food,attrs){
+ const on=Boolean(food?.starred),name=escapeHTML(String(food?.name||"food"));
+ return `<button type="button" class="food-star-toggle" ${attrs} aria-pressed="${on}" aria-label="${on?"Unstar":"Star"} ${name}" title="${on?"Starred":"Star"}">${MY_FOOD_STAR_ICON}</button>`;
+}
+// One row of My foods. Tapping the row opens the log screen, the star saves at once,
+// and swiping left removes the food (with Undo).
+function myFoodRowMarkup(food,context="list"){
+ const id=escapeHTML(encodeURIComponent(String(food.id))),shown=myFoodShownPortion(food),n=shown.nutrition;
+ const name=escapeHTML(food.name||"Unnamed food"),brand=food.brand?`<span class="food-brand-inline">· ${escapeHTML(food.brand)}</span>`:"";
+ const amount=shown.logged?`Last ${escapeHTML(shown.label)}`:escapeHTML(shown.label);
+ const content=`<div class="food-row ql-food-card my-food-row"><div class="ql-food-main my-food-open" role="button" tabindex="0" data-my-food-open="${id}" data-my-food-context="${escapeHTML(context)}" aria-label="Log ${name}${food.brand?`, ${escapeHTML(food.brand)}`:""}: ${amount}, ${fmtWhole(n.calories)} kcal"><div class="food-title-line"><span class="ql-food-name">${name}</span>${brand}</div><div class="ql-food-meta">${amount} · <strong>${fmtWhole(n.calories)}</strong> kcal · ${macroInlineMarkup(n,{unit:""})}</div>${foodMacroBarMarkup(n)}</div>${myFoodStarButtonMarkup(food,`data-my-food-star="${id}"`)}</div>`;
+ return foodSwipeRow(food,"my",content,false);
+}
+function starredMyFoods(){return myFoods.filter(food=>food.starred)}
+// Home count, Quick Log's Starred tab, Recently logged, the My foods screen and search.
+function renderMyFoodViews(){
+ const count=document.getElementById("myFoodsCount");if(count)count.textContent=myFoods.length?String(myFoods.length):"";
+ const starred=starredMyFoods();
+ const tabCount=document.getElementById("quickLogSavedTabCount");if(tabCount)tabCount.textContent=starred.length?String(starred.length):"";
+ const el=document.getElementById("savedFoodList");
+ if(el){
+  el.classList.toggle("muted",!starred.length);
+  el.innerHTML=starred.length?starred.slice(0,30).map(food=>myFoodRowMarkup(food,"quicklog")).join(""):'<p class="text-sm muted">Tap ☆ on a food to keep it here.</p>';
  }
- return foodSwipeRow(f,isRecipe?"recipe":"saved",content,false);
+ if(homeActionMenuOpen)renderQuickLogRecent({keepLimit:true});
+ const library=document.getElementById("foodLibraryScreen");if(library&&!library.classList.contains("hidden"))renderFoodBrowse();
+ if(!document.getElementById("foodModal")?.classList.contains("hidden"))updateFoodModalStar();
 }
-function renderSavedFoods(){
- const el=document.getElementById("savedFoodList"),count=document.getElementById("savedFoodCount");if(!el)return;
- const collection=savedFoodCollectionCandidates();
- if(count)count.textContent=collection.length?String(collection.length):"";
- const tabCount=document.getElementById("quickLogSavedTabCount");if(tabCount)tabCount.textContent=collection.length?String(collection.length):"";
- el.classList.add("saved-food-home-scroll");el.classList.toggle("muted",!collection.length);
- if(!collection.length){el.innerHTML='<p class="text-sm muted">No saved foods or recipe ingredients yet.</p>';return}
- el.innerHTML=collection.slice(0,20).map((food,index)=>savedFoodCollectionRow(food,index,"home")).join("");
+function myFoodsChanged(){persist();renderMyFoodViews();if(homeActionMenuOpen)renderFoodSearch();}
+function openMyFood(id,context=""){
+ const food=myFoodById(id);if(!food)return;
+ const open=()=>{openFoodModal(true,{...food});};
+ if(context==="search")openFromQuickLogSearch(open);
+ else{if(context==="library")closeFoodBrowse();open();}
 }
-
-function useSavedFood(id){const f=savedFoods.find(x=>String(x.id)===String(id));if(!f)return;openFoodModal(true,f)}
-function editSavedFood(id){const f=savedFoods.find(x=>String(x.id)===String(id));if(!f)return;openFoodModal(true,f);editingSavedFoodId=f.id;document.getElementById("foodModalTitle").textContent="Edit saved food";const saveBtn=document.querySelector('#foodModal button[onclick="saveFoodTemplate()"]');if(saveBtn)saveBtn.textContent="Save changes"}
-function deleteSavedFood(id){if(!confirm("Remove this food from My Foods?"))return;savedFoods=savedFoods.filter(f=>String(f.id)!==String(id));persist();renderSavedFoods();if(!document.getElementById("foodLibraryScreen").classList.contains("hidden"))renderFoodBrowse();showToast("Saved food removed.")}
-
-document.getElementById("savedFoodList").addEventListener("click",event=>{
- const button=event.target.closest("button[data-saved-action]");
- if(!button)return;
- const action=button.dataset.savedAction,id=decodeURIComponent(button.dataset.savedFoodId||"");
- const food=savedFoodCollectionCandidates().find(item=>String(item.id??"")===id);if(!food)return;
- if(action==="add"){if(food._recipeIngredient)logRecipeIngredientFood(food);else useSavedFood(food.id)}
- else if(action==="edit"){if(food._recipeIngredient)editRecipeIngredientSource(food);else editSavedFood(food.id)}
- else if(action==="delete"&&!food._recipeIngredient)deleteSavedFood(food.id);
+function toggleMyFoodStar(id){
+ const food=myFoodById(id);if(!food)return;
+ setMyFoodStarred(food,!food.starred);myFoodsChanged();
+}
+function deleteMyFoodWithUndo(id){
+ const removed=removeMyFood(id);if(!removed)return false;
+ myFoodsChanged();
+ showToast(`Removed ${removed.name} from My foods.`,{actionLabel:"Undo",onAction:()=>{restoreMyFood(removed);myFoodsChanged();}});
+ return true;
+}
+document.addEventListener("click",event=>{
+ const target=event.target instanceof Element?event.target:null;if(!target)return;
+ const star=target.closest("[data-my-food-star]");
+ if(star){event.preventDefault();toggleMyFoodStar(decodeURIComponent(star.dataset.myFoodStar||""));return}
+ const open=target.closest("[data-my-food-open]");
+ if(open){event.preventDefault();openMyFood(decodeURIComponent(open.dataset.myFoodOpen||""),open.dataset.myFoodContext||"");}
+});
+document.addEventListener("keydown",event=>{
+ if(event.key!=="Enter"&&event.key!==" ")return;
+ const open=event.target instanceof Element?event.target.closest("[data-my-food-open]"):null;
+ if(!open||event.target!==open)return;
+ event.preventDefault();openMyFood(decodeURIComponent(open.dataset.myFoodOpen||""),open.dataset.myFoodContext||"");
 });
 
 function currentPendingLabelPhotoUrl(){
@@ -2392,7 +2762,7 @@ function openFoodModal(manual,data=null){
  activeFoodModalFdcId=String(data?._usdaFdcId||"");
  activeFoodModalData=data||null;
  foodPortionControlsTouched=false;setFoodPortionHint("",false);
- editingId=null;editingSavedFoodId=null;const saveBtn=document.querySelector('#foodModal button[onclick="saveFoodTemplate()"]');if(saveBtn)saveBtn.textContent="☆ Save to My Foods";
+ editingId=null;
  activeSourcePortionOptions=normalizeSourceServingOptions(data?.sourceServingOptions||data?.source_serving_options||[]);
  const servingMeta=parseServingMeta(data?.serving||"");
  const legacyEstimatedPieces=Boolean(data?.piecesPerServingEstimated);
@@ -2401,7 +2771,7 @@ function openFoodModal(manual,data=null){
  const servingDescription=data?.serving||(savedPieces?`${savedPieces}${(data?.servingGrams??servingMeta.grams)?` (${data?.servingGrams??servingMeta.grams} g)`:""}`:((data?.servingGrams??servingMeta.grams)?`${data?.servingGrams??servingMeta.grams} g`:""));
  const initialSalt=data?.salt!=null&&data.salt!==""?Number(data.salt):(data?.sodium!=null&&data.sodium!==""?Math.round(Number(data.sodium)/400*1000)/1000:"");
  const initialSodium=initialSalt!==""?Math.round(Number(initialSalt)*400*10)/10:(data?.sodium??"");
- const fields={foodName:data?.name||"",foodBrand:data?.brand||data?.brandName||data?.brandOwner||"",servingSize:servingDescription,foodCalories:data?.calories??"",foodProtein:data?.protein??"",foodCarbs:data?.carbs??"",foodFat:data?.fat??"",foodSalt:initialSalt,foodSodium:initialSodium,foodFiber:data?.fiber??"",foodSugar:data?.sugar??"",foodSatFat:data?.satFat??"",foodCholesterol:data?.cholesterol??"",foodAddedSugar:data?.addedSugar??"",foodPotassium:data?.potassium??"",foodPolyFat:data?.polyFat??"",foodMonoFat:data?.monoFat??"",foodTransFat:data?.transFat??"",foodVitaminA:data?.vitaminA??"",foodVitaminC:data?.vitaminC??"",foodCalcium:data?.calcium??"",foodIron:data?.iron??"",foodVitaminD:data?.vitaminD??"",foodSugarAlcohols:data?.sugarAlcohols??"",foodCalciumMg:data?.calciumMg??"",portionAmount:1,gramsServing:data?.servingGrams??servingMeta.grams??"",piecesServing:savedPieces,packageWeightG:data?.packageWeightG??data?.package_weight_g??"",packagePieceCount:data?.packagePieceCount??data?.package_piece_count??""};
+ const fields={foodName:data?.name||"",foodBrand:data?.brand||data?.brandName||data?.brandOwner||"",servingSize:servingDescription,foodCalories:data?.calories??"",foodProtein:data?.protein??"",foodCarbs:data?.carbs??"",foodFat:data?.fat??"",foodSalt:initialSalt,foodSodium:initialSodium,foodFiber:data?.fiber??"",foodSugar:data?.sugar??"",foodSatFat:data?.satFat??"",foodCholesterol:data?.cholesterol??"",foodAddedSugar:data?.addedSugar??"",foodPotassium:data?.potassium??"",foodPolyFat:data?.polyFat??"",foodMonoFat:data?.monoFat??"",foodTransFat:data?.transFat??"",foodVitaminA:data?.vitaminA??"",foodVitaminC:data?.vitaminC??"",foodCalcium:data?.calcium??"",foodIron:data?.iron??"",portionAmount:1,gramsServing:data?.servingGrams??servingMeta.grams??"",piecesServing:savedPieces,packageWeightG:data?.packageWeightG??data?.package_weight_g??"",packagePieceCount:data?.packagePieceCount??data?.package_piece_count??""};
  if(Array.isArray(data?.unreported))for(const key of data.unreported)for(const id of nutrientCoverageFieldIds(key))if(id in fields)fields[id]="";
  Object.entries(fields).forEach(([id,v])=>document.getElementById(id).value=v);
  // 2.18.18: a new entry without a name or brand is a quick add, usually eyeballed, so Estimated
@@ -2428,12 +2798,12 @@ function openFoodModal(manual,data=null){
  document.getElementById("nutritionFieldsDetails").open=!!pendingLabelPhotoUrl||!data;
  document.getElementById("foodMoreDetails").open=!!pendingLabelPhotoUrl||!data;
  const foodContext=document.getElementById("foodModalContext");if(foodContext)foodContext.textContent=quickLogContextLabel();
- const primaryFoodButton=document.querySelector('#foodModal .food-modal-footer button[onclick="saveFood()"]');if(primaryFoodButton&&primaryFoodButton.textContent==="Save changes")primaryFoodButton.textContent="Add to diary";
  resetFoodIdentityEditors();
  syncFoodIdentityDisplay();
- document.getElementById("foodModalTitle").textContent=pendingLabelPhotoUrl?"Review scanned label":data?"Add saved food":"Add food";
+ document.getElementById("foodModalTitle").textContent=pendingLabelPhotoUrl?"Review scanned label":data?"Log food":"Add food";
  syncLabelPhotoPreview();
  updatePreview();
+ startFoodEditorSession(data);
  const modal=document.getElementById("foodModal");
  modal.classList.remove("hidden");
  const modalBody=modal.querySelector(".food-modal-body");
@@ -2668,32 +3038,21 @@ function resolveDiaryPortionSelection(entry){
  }
  return {unit:"serving",amount:(Number(entry?.multiplier)>0?Number(entry.multiplier):1)};
 }
-// Portion defaults are shared across connected profiles: the most recently logged
-// serving by either person wins. Scan each diary once and retain only the newest match,
-// avoiding a merged array and a full sort. The active `foods` array is authoritative;
-// only the other profile's already-synchronized snapshot needs to be parsed.
+// The amount last logged for this food by this profile: My foods keeps it as lastAmount;
+// the diary is the fallback for a food that is no longer in My foods.
 function mostRecentLoggedPortionForFood(food){
  if(!food||!String(food.name||"").trim())return null;
  const identity=foodIdentityKey(food);
  if(!identity||identity==="|")return null;
- let latest=null,latestTime=-1;
- const considerEntries=entries=>{
-  if(!Array.isArray(entries))return;
-  for(const entry of entries){
+ const mine=(myFoodById(food.id)&&myFoodIdentity(myFoodById(food.id))===identity?myFoodById(food.id):null)||myFoodByIdentity(food);
+ let latest=mine?.lastAmount?{...food,portionUnit:mine.lastAmount.unit,portionAmount:mine.lastAmount.amount,portionLabel:mine.lastAmount.label,multiplier:mine.lastAmount.multiplier}:null;
+ if(!latest){
+  let latestTime=-1;
+  for(const entry of foods){
    if(foodIdentityKey(entry)!==identity)continue;
    const time=diaryEntryTimestamp(entry);
-   // >= preserves the established "later row wins" behavior for equal timestamps.
    if(!latest||time>=latestTime){latest=entry;latestTime=time;}
   }
- };
- considerEntries(foods);
- const active=typeof activeSharedProfile==="function"?activeSharedProfile():null;
- const activeId=active?.id==null?"":String(active.id);
- for(const profile of sharedWorkspaceState?.profiles||[]){
-  if(activeId&&String(profile?.id)===activeId)continue;
-  const raw=profile?.storage?.[STORAGE_KEY];
-  if(typeof raw!=="string"||!raw)continue;
-  try{considerEntries(JSON.parse(raw));}catch{}
  }
  if(!latest)return null;
  const selection=resolveDiaryPortionSelection(latest),amount=Number(selection?.amount);
@@ -2708,11 +3067,11 @@ function applyMostRecentLoggedPortionDefaults(food){
  if(amount)amount.value=String(selection.amount);
  return true;
 }
-// Amount stepper: grams and millilitres move by 10, ounces and servings by a half, pieces by one.
+// Amount stepper: grams and millilitres move by 10; ounces, servings and pieces by one.
 function foodPortionStepSize(unit){
  if(unit==="gram"||/^(ml|millilit)/i.test(unit))return 10;
  if(unit==="piece"||unit==="packagePiece")return 1;
- return .5;
+ return 1;
 }
 function stepFoodPortion(direction){
  const input=document.getElementById("portionAmount"),unit=document.getElementById("portionUnit")?.value||"serving";if(!input)return;
@@ -2776,74 +3135,80 @@ function currentBaseFood(){
  const saltText=document.getElementById("foodSalt").value.trim(),sodiumText=document.getElementById("foodSodium").value.trim();
  const saltValue=saltText!==""?foodNutritionNumber("foodSalt"):(sodiumText!==""?Math.max(0,foodNutritionNumber("foodSodium")/400):0);
  const sodiumValue=saltText!==""?Math.round(saltValue*400*10)/10:(sodiumText!==""?foodNutritionNumber("foodSodium"):0);
- return {name:document.getElementById("foodName").value.trim(),brand:document.getElementById("foodBrand").value.trim(),serving:document.getElementById("servingSize").value.trim(),servingGrams:number("gramsServing")||parseServingMeta(document.getElementById("servingSize").value).grams||0,piecesPerServing:parseUnitServing(document.getElementById("piecesServing").value).count||parseServingMeta(document.getElementById("servingSize").value).pieces||0,piecesPerServingText:document.getElementById("piecesServing").value.trim(),piecesPerServingEstimated:false,sourceServingOptions:activeSourcePortionOptions.map(option=>({...option,sourceIds:[...(option.sourceIds||[])]})),packageWeightG:packageWeightGrams(),packagePieceCount:packagePiecesCount(),calories:foodNutritionNumber("foodCalories"),protein:foodNutritionNumber("foodProtein"),carbs:foodNutritionNumber("foodCarbs"),fat:foodNutritionNumber("foodFat"),salt:saltValue,sodium:sodiumValue,fiber:foodNutritionNumber("foodFiber"),sugar:foodNutritionNumber("foodSugar"),satFat:foodNutritionNumber("foodSatFat"),cholesterol:foodNutritionNumber("foodCholesterol"),addedSugar:foodNutritionNumber("foodAddedSugar"),potassium:foodNutritionNumber("foodPotassium"),polyFat:foodNutritionNumber("foodPolyFat"),monoFat:foodNutritionNumber("foodMonoFat"),transFat:foodNutritionNumber("foodTransFat"),vitaminA:foodNutritionNumber("foodVitaminA"),vitaminC:foodNutritionNumber("foodVitaminC"),calcium:foodNutritionNumber("foodCalcium"),iron:foodNutritionNumber("foodIron"),vitaminD:foodNutritionNumber("foodVitaminD"),sugarAlcohols:foodNutritionNumber("foodSugarAlcohols"),calciumMg:foodNutritionNumber("foodCalciumMg"),unreported:foodEditorUnreportedKeys(),source:document.getElementById("foodSource")?.value||"Manual entry"};
+ return {name:document.getElementById("foodName").value.trim(),brand:document.getElementById("foodBrand").value.trim(),serving:document.getElementById("servingSize").value.trim(),servingGrams:number("gramsServing")||parseServingMeta(document.getElementById("servingSize").value).grams||0,piecesPerServing:parseUnitServing(document.getElementById("piecesServing").value).count||parseServingMeta(document.getElementById("servingSize").value).pieces||0,piecesPerServingText:document.getElementById("piecesServing").value.trim(),piecesPerServingEstimated:false,sourceServingOptions:activeSourcePortionOptions.map(option=>({...option,sourceIds:[...(option.sourceIds||[])]})),packageWeightG:packageWeightGrams(),packagePieceCount:packagePiecesCount(),calories:foodNutritionNumber("foodCalories"),protein:foodNutritionNumber("foodProtein"),carbs:foodNutritionNumber("foodCarbs"),fat:foodNutritionNumber("foodFat"),salt:saltValue,sodium:sodiumValue,fiber:foodNutritionNumber("foodFiber"),sugar:foodNutritionNumber("foodSugar"),satFat:foodNutritionNumber("foodSatFat"),cholesterol:foodNutritionNumber("foodCholesterol"),addedSugar:foodNutritionNumber("foodAddedSugar"),potassium:foodNutritionNumber("foodPotassium"),polyFat:foodNutritionNumber("foodPolyFat"),monoFat:foodNutritionNumber("foodMonoFat"),transFat:foodNutritionNumber("foodTransFat"),vitaminA:foodNutritionNumber("foodVitaminA"),vitaminC:foodNutritionNumber("foodVitaminC"),calcium:foodNutritionNumber("foodCalcium"),iron:foodNutritionNumber("foodIron"),unreported:foodEditorUnreportedKeys(),source:document.getElementById("foodSource")?.value||"Manual entry"};
 }
 function foodIdentityKey(food){return `${foodSearchNorm(food.name)}|${foodSearchNorm(food.brand||"")}`}
-function loadLocalRecentFoodTombstones(){try{const value=JSON.parse(macroTrackIsolatedStorage.getItem(RECENT_FOOD_TOMBSTONES_KEY)||"[]");return Array.isArray(value)?value:[]}catch{return []}}
-function getActiveRecentFoodTombstones(){
- const rows=(sharedWorkspaceState&&Array.isArray(sharedWorkspaceState.sharedFoodTombstones))?sharedWorkspaceState.sharedFoodTombstones:loadLocalRecentFoodTombstones();
- return rows.filter(item=>item?.collection==="recent"&&item.identity&&(Date.parse(item.deletedAt||0)||0)>0);
-}
-function isRecentFoodTombstoned(food,stamp=""){
- const identity=foodIdentityKey(food);if(!identity||identity==="|")return false;
- let deletedAt=0;for(const item of getActiveRecentFoodTombstones())if(item.identity===identity)deletedAt=Math.max(deletedAt,Date.parse(item.deletedAt||0)||0);
- if(!deletedAt)return false;
- const value=stamp||food?.lastUsed||food?.timestamp||food?.updatedAt||food?.createdAt||food?.date||"";
- const recordAt=Date.parse(value)||0;
- return deletedAt>=recordAt;
-}
-function recordRecentFoodTombstone(identity){
- if(!identity||identity==="|")return;
- const marker={collection:"recent",identity,deletedAt:new Date().toISOString()};
- if(sharedWorkspaceState){
-  const rows=Array.isArray(sharedWorkspaceState.sharedFoodTombstones)?sharedWorkspaceState.sharedFoodTombstones:[];
-  const map=new Map();for(const item of [...rows,marker]){if(!item?.identity||!item?.collection)continue;const key=`${item.collection}|${item.identity}`,old=map.get(key);if(!old||(Date.parse(item.deletedAt||0)||0)>(Date.parse(old.deletedAt||0)||0))map.set(key,item)}
-  sharedWorkspaceState.sharedFoodTombstones=[...map.values()].filter(item=>item.collection==="recent"||Date.now()-(Date.parse(item.deletedAt||0)||0)<120*86400000).slice(-2000);
-  persistSharedWorkspaceLocal();
- }else{
-  const rows=loadLocalRecentFoodTombstones(),map=new Map();for(const item of [...rows,marker]){if(item?.identity&&item?.collection){const key=`${item.collection}|${item.identity}`,old=map.get(key);if(!old||(Date.parse(item.deletedAt||0)||0)>(Date.parse(old.deletedAt||0)||0))map.set(key,item)}}
-  try{macroTrackIsolatedStorage.setItem(RECENT_FOOD_TOMBSTONES_KEY,JSON.stringify([...map.values()].filter(item=>item.collection==="recent"||Date.now()-(Date.parse(item.deletedAt||0)||0)<120*86400000).slice(-2000)))}catch{}
- }
-}
 function foodSwipeRow(food,kind,innerHtml,plain=false){
- const allowedKinds=["saved","recent","recipe","diary"],type=allowedKinds.includes(kind)?kind:"recent";
+ const type=kind==="diary"?"diary":"my";
  const id=String(food?.id??""),identity=foodIdentityKey(food),name=String(food?.name||"Unnamed food");
- const label=type==="saved"?"My saved foods":type==="recipe"?"saved meals":type==="diary"?"food diary":"Recently Logged Foods";
+ const label=type==="diary"?"food diary":"My foods";
  const diaryClass=type==="diary"?" food-swipe-item--diary":"";
- const collectionClass=type==="saved"||type==="recipe"?" food-swipe-item--saved-food":"";
+ const collectionClass=type==="my"?" food-swipe-item--saved-food":"";
  return `<div class="food-swipe-item${plain?" food-swipe-item--plain":""}${diaryClass}${collectionClass}" data-food-swipe data-food-kind="${type}" data-food-id="${escapeHTML(encodeURIComponent(id))}" data-food-identity="${escapeHTML(encodeURIComponent(identity))}" data-food-name="${escapeHTML(encodeURIComponent(name))}"><button type="button" class="food-swipe-delete" data-food-swipe-delete tabindex="-1" aria-label="Remove ${escapeHTML(name)} from ${label}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="m19 6-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/></svg></button><div class="food-swipe-front">${innerHtml}</div></div>`;
 }
-function addToRecents(base){
- if(window.MACROTRACK_ISOLATED_COPY)return;
- if(!String(base?.name||"").trim())return;
- const key=foodIdentityKey(base);
- if(!key||key==="|")return;
- recentFoods=recentFoods.filter(f=>foodIdentityKey(f)!==key);
- recentFoods.unshift({...base,id:"recent-"+(crypto.randomUUID?crypto.randomUUID():Date.now()),lastUsed:new Date().toISOString()});
- recentFoods=recentFoods.slice(0,RECENT_FOODS_LIMIT);
+// ---------------- LOG SCREEN AND MY FOODS ----------------
+// The log screen is also the food editor. It remembers which My foods record it was
+// opened from, where its values came from, and the values it opened with, so saving
+// knows whether the definition changed (custom stays custom; a database or scan
+// food becomes "edited"). Diary entries are copies and never change with the food.
+let foodEditorMyFoodId=null,foodEditorOrigin="custom",foodEditorBaseline=null;
+function startFoodEditorSession(data){
+ const linked=data?myFoodById(data.id):null;
+ const match=linked&&myFoodIdentity(linked)===myFoodIdentity(data)?linked:null;
+ foodEditorMyFoodId=match?.id||null;
+ foodEditorOrigin=match?match.origin:myFoodOriginForData(data,Boolean(pendingLabelPhotoUrl));
+ foodEditorBaseline=myFoodDefinitionKey(currentBaseFood());
 }
-function saveFoodTemplate(){
+function foodEditorChanged(base){return foodEditorBaseline!==null&&myFoodDefinitionKey(base)!==foodEditorBaseline}
+function foodEditorRecord(base){return (foodEditorMyFoodId&&myFoodById(foodEditorMyFoodId))||myFoodByIdentity(base)}
+function saveEditorFoodDefinition(base,now=new Date().toISOString()){
+ const linked=foodEditorMyFoodId?myFoodById(foodEditorMyFoodId):null,existing=linked||myFoodByIdentity(base);
+ const userChanged=foodEditorChanged(base);
+ const changed=linked?userChanged:existing?myFoodDefinitionKey(base)!==myFoodDefinitionKey(existing):true;
+ const origin=!userChanged?(linked?linked.origin:foodEditorOrigin):(foodEditorOrigin==="custom"?"custom":"edited");
+ const record=saveMyFoodDefinition(base,{id:linked?.id||null,origin:existing&&!changed?existing.origin:origin,definitionChanged:changed,now});
+ if(record){foodEditorMyFoodId=record.id;foodEditorOrigin=record.origin;foodEditorBaseline=myFoodDefinitionKey(base);}
+ return record;
+}
+function saveFoodWithoutLogging(){
  const base=currentBaseFood();
  if(!base.name){showToast("Enter a food name before saving.");return}
- const existingIndex=editingSavedFoodId?savedFoods.findIndex(f=>String(f.id)===String(editingSavedFoodId)):-1;
- const duplicateIndex=savedFoods.findIndex(f=>foodIdentityKey(f)===foodIdentityKey(base)&&String(f.id)!==String(editingSavedFoodId||""));
- if(duplicateIndex>=0&&!confirm("A saved food with this name and brand already exists. Replace that entry?"))return;
- const previous=existingIndex>=0?savedFoods[existingIndex]:duplicateIndex>=0?savedFoods[duplicateIndex]:null;
- const id=editingSavedFoodId||(duplicateIndex>=0?savedFoods[duplicateIndex].id:(crypto.randomUUID?crypto.randomUUID():String(Date.now())));
- const originalCreatedAt=previous?.createdAt||previous?.savedAt||previous?.updatedAt||previous?.timestamp||"";
- const item={...base,id,...(originalCreatedAt?{createdAt:originalCreatedAt}:previous?{}:{createdAt:new Date().toISOString()})};
- if(existingIndex>=0)savedFoods[existingIndex]=item;else if(duplicateIndex>=0)savedFoods[duplicateIndex]=item;else savedFoods.push(item);
- editingSavedFoodId=item.id;persist();renderSavedFoods();
- if(pendingLabelPhotoUrl){const saveBtn=document.querySelector('#foodModal button[onclick="saveFoodTemplate()"]');if(saveBtn)saveBtn.textContent="✓ Saved to My Foods";showToast("Saved to My Foods. You can still log this food.");return}
- editingSavedFoodId=null;closeFoodModal();showToast("Saved food updated.");
+ const record=saveEditorFoodDefinition(base);if(!record)return;
+ myFoodsChanged();
+ showToast("Saved to My foods. Past diary entries are unchanged.");
 }
-function saveFood(){const base=currentBaseFood();const multiplier=getMultiplier();if(multiplier<=0||!Number.isFinite(multiplier)){showToast("Enter a valid portion size.");return}const entry={id:editingId||(crypto.randomUUID?crypto.randomUUID():String(Date.now())),date:selectedDate,name:base.name,brand:base.brand||"",serving:base.serving,portionLabel:getPortionLabel(),portionUnit:document.getElementById("portionUnit")?.value||"serving",portionAmount:number("portionAmount"),servingGrams:base.servingGrams,piecesPerServing:base.piecesPerServing,piecesPerServingText:base.piecesPerServingText,piecesPerServingEstimated:Boolean(base.piecesPerServingEstimated),sourceServingOptions:base.sourceServingOptions||[],packageWeightG:base.packageWeightG||0,packagePieceCount:base.packagePieceCount||0,source:base.source,multiplier,calories:base.calories*multiplier,protein:base.protein*multiplier,carbs:base.carbs*multiplier,fat:base.fat*multiplier,salt:base.salt*multiplier,sodium:base.sodium*multiplier,fiber:base.fiber*multiplier,sugar:base.sugar*multiplier,satFat:base.satFat*multiplier,cholesterol:base.cholesterol*multiplier,addedSugar:base.addedSugar*multiplier,potassium:base.potassium*multiplier,polyFat:base.polyFat*multiplier,monoFat:base.monoFat*multiplier,transFat:base.transFat*multiplier,vitaminA:base.vitaminA*multiplier,vitaminC:base.vitaminC*multiplier,calcium:base.calcium*multiplier,iron:base.iron*multiplier,vitaminD:base.vitaminD*multiplier,sugarAlcohols:base.sugarAlcohols*multiplier,calciumMg:base.calciumMg*multiplier,timestamp:new Date().toISOString()};if(editingId)foods=foods.map(f=>f.id===editingId?entry:f);else foods.push(entry);addToRecents(base);persist();autoUpdateLoggingCompleteness(entry.date);recordDiagnostic("food_logged");closeFoodModal();render()}
+function updateFoodModalStar(){
+ const button=document.getElementById("foodModalStarButton");if(!button)return;
+ const base={name:document.getElementById("foodName")?.value||"",brand:document.getElementById("foodBrand")?.value||""};
+ const record=String(base.name).trim()?foodEditorRecord(base):null,on=Boolean(record?.starred);
+ button.setAttribute("aria-pressed",String(on));button.setAttribute("aria-label",on?"Unstar this food":"Star this food");button.title=on?"Starred":"Star";
+}
+// Starring saves at once. A food not yet in My foods is added with the values shown.
+function toggleFoodModalStar(){
+ const base=currentBaseFood();
+ if(!base.name){showToast("Enter a food name before starring.");return}
+ let record=foodEditorRecord(base);
+ if(record)record=setMyFoodStarred(record,!record.starred);
+ else{record=saveEditorFoodDefinition(base);record=setMyFoodStarred(record,true);}
+ foodEditorMyFoodId=record?.id||foodEditorMyFoodId;
+ myFoodsChanged();updateFoodModalStar();
+}
+// Footer: "Save without logging" and "Log" ("Add to meal" for a meal ingredient,
+// "Save changes" when editing a diary entry, which leaves My foods alone).
+function configureFoodModalButtons(){
+ const save=document.getElementById("foodSaveOnlyButton"),primary=document.getElementById("foodLogButton");
+ if(primary)primary.textContent=mealIngredientCaptureMode?"Add to meal":editingId?"Save changes":"Log";
+ if(save)save.classList.toggle("hidden",Boolean(editingId)&&!mealIngredientCaptureMode);
+ document.body.classList.toggle("meal-ingredient-mode",Boolean(mealIngredientCaptureMode));
+ updateFoodModalStar();
+}
 function editDiaryFood(id){
  const entry=foods.find(f=>String(f.id)===String(id));if(!entry)return;
  if(entry.source===QUICK_ESTIMATE_SOURCE){openQuickEstimate(entry.id);return}
+ if(isLoggedMeal(entry)){openLoggedMealEditor(entry.id);return}
  const multiplier=Number(entry.multiplier)||1,divisor=multiplier>0?multiplier:1;
  const selection=resolveDiaryPortionSelection(entry);
- const base={...entry,calories:(Number(entry.calories)||0)/divisor,protein:(Number(entry.protein)||0)/divisor,carbs:(Number(entry.carbs)||0)/divisor,fat:(Number(entry.fat)||0)/divisor,salt:entry.salt==null?"":Number(entry.salt)/divisor,sodium:entry.sodium==null?"":Number(entry.sodium)/divisor,fiber:(Number(entry.fiber)||0)/divisor,sugar:(Number(entry.sugar)||0)/divisor,satFat:(Number(entry.satFat)||0)/divisor,cholesterol:(Number(entry.cholesterol)||0)/divisor,addedSugar:(Number(entry.addedSugar)||0)/divisor,potassium:(Number(entry.potassium)||0)/divisor,polyFat:(Number(entry.polyFat)||0)/divisor,monoFat:(Number(entry.monoFat)||0)/divisor,transFat:(Number(entry.transFat)||0)/divisor,vitaminA:(Number(entry.vitaminA)||0)/divisor,vitaminC:(Number(entry.vitaminC)||0)/divisor,calcium:(Number(entry.calcium)||0)/divisor,iron:(Number(entry.iron)||0)/divisor,vitaminD:entry.vitaminD==null?"":Number(entry.vitaminD)/divisor,sugarAlcohols:entry.sugarAlcohols==null?"":Number(entry.sugarAlcohols)/divisor,calciumMg:entry.calciumMg==null?"":Number(entry.calciumMg)/divisor};
+ const base={...entry,calories:(Number(entry.calories)||0)/divisor,protein:(Number(entry.protein)||0)/divisor,carbs:(Number(entry.carbs)||0)/divisor,fat:(Number(entry.fat)||0)/divisor,salt:entry.salt==null?"":Number(entry.salt)/divisor,sodium:entry.sodium==null?"":Number(entry.sodium)/divisor,fiber:(Number(entry.fiber)||0)/divisor,sugar:(Number(entry.sugar)||0)/divisor,satFat:(Number(entry.satFat)||0)/divisor,cholesterol:(Number(entry.cholesterol)||0)/divisor,addedSugar:(Number(entry.addedSugar)||0)/divisor,potassium:(Number(entry.potassium)||0)/divisor,polyFat:(Number(entry.polyFat)||0)/divisor,monoFat:(Number(entry.monoFat)||0)/divisor,transFat:(Number(entry.transFat)||0)/divisor,vitaminA:(Number(entry.vitaminA)||0)/divisor,vitaminC:(Number(entry.vitaminC)||0)/divisor,calcium:(Number(entry.calcium)||0)/divisor,iron:(Number(entry.iron)||0)/divisor};
  selectedDate=entry.date||selectedDate;renderDate();openFoodModal(true,base);editingId=entry.id;
  const unit=document.getElementById("portionUnit"),amount=document.getElementById("portionAmount");
  if(unit&&[...unit.options].some(option=>option.value===selection.unit)){unit.value=selection.unit;if(amount)amount.value=String(selection.amount);}
@@ -2852,7 +3217,7 @@ function editDiaryFood(id){
  const target=document.getElementById("foodLogTarget");if(target)target.value="active";
  document.getElementById("foodModalTitle").textContent="Edit diary entry";updatePreview();
  const foodContext=document.getElementById("foodModalContext");if(foodContext)foodContext.textContent=quickLogContextLabel().replace(/^Adding to/,"Logged on");
- const primaryFoodButton=document.querySelector('#foodModal .food-modal-footer button[onclick="saveFood()"]');if(primaryFoodButton)primaryFoodButton.textContent="Save changes";
+ configureFoodModalButtons();
 }
 function deleteFood(id,confirmed=false){if(!confirmed&&!confirm("Delete this food entry?"))return;const removed=foods.find(f=>String(f.id)===String(id));foods=foods.filter(f=>String(f.id)!==String(id));persist();if(removed)autoUpdateLoggingCompleteness(removed.date);render();showToast("Entry deleted.")}
 
@@ -3015,139 +3380,20 @@ function brandMatchInfo(food,brandQuery){
  if(!brandText&&!storeText)return {match:false,type:"Brand not listed",score:-12};
  return {match:false,type:"Different brand",score:-34};
 }
-function historyFoodAsBase(entry){
- const m=Number(entry.multiplier)||1;
- const base={...entry};
- ["calories","protein","carbs","fat","sodium","fiber","sugar","satFat","cholesterol","addedSugar","potassium","polyFat","monoFat","transFat","vitaminA","vitaminC","calcium","iron","vitaminD","sugarAlcohols","calciumMg"].forEach(k=>base[k]=Number(entry[k]||0)/m);
- base.servingGrams=Number(entry.servingGrams)||parseServingMeta(entry.serving||"").grams||0;
- base.piecesPerServing=Number(entry.piecesPerServing)||parseServingMeta(entry.serving||"").pieces||0;
- base.piecesPerServingText=entry.piecesPerServingText||((base.piecesPerServing>0)?`${base.piecesPerServing} ${parseServingMeta(entry.serving||"").unit||"pieces"}`:"");
- base.source=entry.source||"Your food history";
- return base;
-}
-function diaryHistoryFoodRows(){
- const rows=[];
- const storageKey=typeof STORAGE_KEY==="string"?STORAGE_KEY:"macrotrack_food_v1";
- const profiles=typeof sharedWorkspaceState!=="undefined"&&Array.isArray(sharedWorkspaceState?.profiles)?sharedWorkspaceState.profiles.slice(0,2):[];
- for(const profile of profiles){
-  const raw=profile?.storage?.[storageKey];let entries=[];
-  try{entries=Array.isArray(raw)?raw:JSON.parse(raw||"[]")}catch{}
-  if(Array.isArray(entries))rows.push(...entries);
- }
- // Always include the currently loaded diary. persist() normally captures it
- // into the active profile snapshot, but this also covers the interval before
- // a just-made local change has been snapshotted.
- if(typeof foods!=="undefined"&&Array.isArray(foods))rows.push(...foods);
- return rows;
-}
-function savedFoodCollectionCandidates(){
- const byIdentity=new Map();let sequence=0;
- const stampMs=value=>{
-  if(typeof value==="number"&&Number.isFinite(value))return value<1e12?value*1000:value;
-  const parsed=Date.parse(String(value||""));return Number.isFinite(parsed)?parsed:0;
- };
- const add=(food,createdAt=0)=>{
-  const key=foodIdentityKey(food);if(!key||key==="|")return;
-  const candidate={food,createdAt:stampMs(createdAt),sequence:sequence++};
-  const existing=byIdentity.get(key);
-  if(!existing||candidate.createdAt>existing.createdAt||(candidate.createdAt===existing.createdAt&&candidate.sequence>existing.sequence))byIdentity.set(key,candidate);
- };
- // Saved templates are ordered by creation, never by last use. `updatedAt` is
- // only a legacy fallback for older shared records that predate `createdAt`.
- // When no timestamp exists, reverse the retained collection order because
- // older app versions appended newly created saved foods to the end.
- for(const food of savedFoods){
-  add({...food},food.createdAt||food.savedAt||food.updatedAt||food.timestamp||"");
- }
- const savedKeys=new Set(byIdentity.keys()),recipeByIdentity=new Map();let recipeSequence=sequence;
- if(typeof meals!=="undefined"&&Array.isArray(meals))for(const meal of meals){
-  for(const ingredient of meal?.ingredients||[]){
-   const key=foodIdentityKey(ingredient);if(!key||key==="|"||savedKeys.has(key))continue;
-   const recordTime=Math.max(
-    stampMs(ingredient.lastUsed),stampMs(ingredient.updatedAt),stampMs(ingredient.timestamp),stampMs(ingredient.createdAt),
-    stampMs(meal.updatedAt),stampMs(meal.createdAt)
-   );
-   const createdAt=ingredient.createdAt||ingredient.savedAt||meal.createdAt||ingredient.updatedAt||meal.updatedAt||ingredient.timestamp||"";
-   const createdTime=stampMs(createdAt);
-   const previous=recipeByIdentity.get(key);if(previous&&previous.createdTime>createdTime)continue;
-   const food={...ingredient,id:`recipe-food:${encodeURIComponent(String(meal.id||"meal"))}:${encodeURIComponent(String(ingredient.id||key))}`,_recipeIngredient:true,_recipeMealId:String(meal.id||""),_recipeIngredientId:String(ingredient.id||""),_recipeMealName:String(meal.name||""),_collectionSortTime:recordTime};
-   recipeByIdentity.set(key,{food,createdAt,createdTime,sequence:recipeSequence++});
-  }
- }
- for(const {food,createdAt} of recipeByIdentity.values())add(food,createdAt);
- return [...byIdentity.values()].sort((a,b)=>{
-  if(a.createdAt!==b.createdAt)return b.createdAt-a.createdAt;
-  return b.sequence-a.sequence;
- }).map(item=>item.food);
-}
+// Typed searches match My foods (this profile only); online results come separately.
 function localFoodCandidates(query,brandQuery=""){
  const q=String(query||"").trim(),b=String(brandQuery||"").trim();
- const allSaved=savedFoodCollectionCandidates();
- const diaryRows=diaryHistoryFoodRows(),diaryNames=new Set(diaryRows.map(foodIdentityKey));
- // A recipe ingredient that has actually been logged remains a Recent result;
- // recipe-only snapshots join the unified saved group below.
- const saved=allSaved.filter(f=>!(f._recipeIngredient&&diaryNames.has(foodIdentityKey(f)))&&foodMatchesRecordQuery(f,q)&&(!b||brandMatchInfo(f,b).match)).map(f=>({...f,_localKind:"saved",_label:f._recipeIngredient?"Recipe ingredient":"My Foods"}));
- const savedNames=new Set(saved.map(foodIdentityKey));
- const recentByName=new Map();
- const considerRecent=(food,stamp,isDiaryHistory)=>{
-  const key=foodIdentityKey(food);
-  // Recipe snapshots are now part of the unified saved-food collection, so
-  // matching rows from the legacy recent cache cannot create duplicates.
-  if(!key||key==="|"||savedNames.has(key)||isRecentFoodTombstoned(food,stamp)||!foodMatchesRecordQuery(food,q)||(b&&!brandMatchInfo(food,b).match))return;
-  const time=String(stamp||food.lastUsed||food.timestamp||food.updatedAt||food.createdAt||food.date||"");
-  const existing=recentByName.get(key);
-  if(!existing||time>existing.time)recentByName.set(key,{food,time,isDiaryHistory});
- };
- // Typed searches can use shared recents and the two independent diary histories.
- // Empty-search previews are supplied separately by recentFoodCandidates().
- if(q)recentFoods.forEach(food=>considerRecent(food,food.lastUsed||food.timestamp||food.updatedAt||food.createdAt||food.date,false));
- diaryRows.forEach(food=>considerRecent(food,food.timestamp||food.updatedAt||food.date,true));
- const recent=[...recentByName.values()].sort((a,b)=>b.time.localeCompare(a.time)).map(item=>{
-  const food=item.isDiaryHistory?historyFoodAsBase(item.food):item.food;
-  return {...food,_localKind:"recent",_label:item.isDiaryHistory?"Recent history":food.source==="Saved meal"?"Recent meal":"Recent"};
- });
- return [...saved,...recent];
+ return myFoods.filter(food=>foodMatchesRecordQuery(food,q)&&(!b||brandMatchInfo(food,b).match));
 }
-function recentFoodCandidates(limit=Infinity){
- const byKey=new Map();
- const add=(entry)=>{
-  if(!String(entry?.name||"").trim())return;
-  const key=foodIdentityKey(entry),stamp=entry.timestamp||entry.updatedAt||entry.date||"";
-  if(!key||key==="|"||isRecentFoodTombstoned(entry,stamp))return;
-  const time=String(stamp||"");
-  const existing=byKey.get(key);
-  if(!existing||time>existing._recentSort){
-   const food=historyFoodAsBase(entry);
-   byKey.set(key,{...food,_localKind:"recent",_label:food.source==="Saved meal"?"Recent meal":"Recent history",lastUsed:time,_recentSort:time});
-  }
- };
- // The blank-search preview is derived only from actual diary rows. In a
- // shared workspace, include both profile diaries without merging their data.
- diaryHistoryFoodRows().forEach(add);
- return [...byKey.values()].sort((a,b)=>String(b._recentSort||"").localeCompare(String(a._recentSort||""))).slice(0,limit).map(({_recentSort,...food})=>food);
-}
-let foodBrowseMode="all",foodBrowseMatches=[];
-function openSavedFoodLibrary(){
- foodBrowseMode="saved";
+function recentFoodCandidates(limit=Infinity){return myFoods.filter(food=>myFoodStamp(food.lastUsed)).slice(0,limit)}
+// The My foods screen: one list in order of last use, with search and a Starred filter.
+let foodBrowseFilter="all";
+function openMyFoodsScreen(filter="all"){
+ foodBrowseFilter=filter==="starred"?"starred":"all";
  const screen=document.getElementById("foodLibraryScreen"),title=document.getElementById("foodLibraryTitle"),input=document.getElementById("foodLibrarySearch"),online=document.getElementById("foodLibraryOnlineResults"),status=document.getElementById("foodLibraryOnlineStatus"),onlineButton=document.getElementById("foodLibraryOnlineSearchButton");
- if(title)title.textContent="My saved foods";
- const preserveLibrarySearch=onlineSearchActive?.context==="library";
- if(input){if(!preserveLibrarySearch)input.value="";input.placeholder="Search saved foods...";}
- updateFoodSearchClearButton("library");
- if(online){if(!preserveLibrarySearch)online.innerHTML="";online.classList.add("hidden");}
- if(status){status.textContent="";status.classList.add("hidden");}
- if(onlineButton)onlineButton.classList.add("hidden");
- if(displayedOnlineContext==="library"&&!preserveLibrarySearch){onlineFoodSearchMatches=[];displayedOnlineQuery="";displayedOnlineBrand="";displayedOnlineContext="";}
- if(screen)screen.classList.remove("hidden");
- renderFoodBrowse();
-}
-function openFoodBrowse(mode="all"){
- if(mode==="saved"){openSavedFoodLibrary();return;}
- foodBrowseMode="all";
- const screen=document.getElementById("foodLibraryScreen"),title=document.getElementById("foodLibraryTitle"),input=document.getElementById("foodLibrarySearch"),online=document.getElementById("foodLibraryOnlineResults"),status=document.getElementById("foodLibraryOnlineStatus"),onlineButton=document.getElementById("foodLibraryOnlineSearchButton");
- if(title)title.textContent="Browse foods";
+ if(title)title.textContent="My foods";
  const preserveLibrarySearch=onlineSearchActive?.context==="library"||(displayedOnlineContext==="library"&&Boolean(displayedOnlineQuery));
- if(input){if(!preserveLibrarySearch)input.value="";input.placeholder="Search foods…";}
+ if(input){if(!preserveLibrarySearch)input.value="";input.placeholder="Search my foods…";}
  updateFoodSearchClearButton("library");
  if(online){if(!preserveLibrarySearch)online.innerHTML="";online.classList.remove("hidden");}
  if(status&&!preserveLibrarySearch){status.textContent="";status.classList.add("hidden");}
@@ -3157,11 +3403,12 @@ function openFoodBrowse(mode="all"){
  renderFoodBrowse();
 }
 function closeFoodBrowse(){document.getElementById("foodLibraryScreen").classList.add("hidden")}
-// Saved foods and meals form one Library: each screen offers a switch to the other.
+// My foods and My meals form one Library: each screen offers a switch to the other.
 function switchLibrarySection(section){
  if(section==="meals"){openMealsScreen();closeFoodBrowse();}
- else{openSavedFoodLibrary();closeMealsScreen();}
+ else{openMyFoodsScreen();closeMealsScreen();}
 }
+function setFoodBrowseFilter(filter){foodBrowseFilter=filter==="starred"?"starred":"all";renderFoodBrowse();document.getElementById("foodLibraryScroll")?.scrollTo({top:0})}
 function renderFoodBrowse(){
  const input=document.getElementById("foodLibrarySearch"),root=document.getElementById("foodLibraryList");if(!input||!root)return;
  const raw=input.value.trim(),parsed=parseCombinedFoodQuery(raw),query=parsed.foodQuery||raw,brand=parsed.brandQuery||"";
@@ -3170,104 +3417,59 @@ function renderFoodBrowse(){
   const online=document.getElementById("foodLibraryOnlineResults");if(online)online.innerHTML="";
   const status=document.getElementById("foodLibraryOnlineStatus");if(status){status.textContent="";status.classList.add("hidden")}
  }
- const matches=[];
- if(foodBrowseMode==="saved"){
-  savedFoodCollectionCandidates().filter(f=>foodMatchesRecordQuery(f,query)&&(!brand||brandMatchInfo(f,brand).match)).forEach(food=>matches.push({food,kind:"saved"}));
- }else{
-  localFoodCandidates(query,brand).forEach(food=>matches.push({food,kind:food._localKind==="saved"?"saved":"recent"}));
- }
- foodBrowseMatches=matches;
- const saved=matches.map((item,index)=>({...item,index})).filter(x=>x.kind==="saved");
- const recent=matches.map((item,index)=>({...item,index})).filter(x=>x.kind==="recent");
- const card=(item)=>{
-  const f=item.food,id=encodeURIComponent(String(f.id??""));
-  const brandText=f.brand?`<span class="food-brand-inline">· ${escapeHTML(f.brand)}</span>`:"";
-  const detail=`${escapeHTML(f.serving||"per serving")} · ${fmtWhole(f.calories)} kcal · ${macroInlineMarkup(f)}`;
-  if(foodBrowseMode==="saved")return `<div class="panel p-3 mb-2"><div class="flex justify-between items-start gap-3"><div class="min-w-0 flex-1"><div class="food-title-line"><span class="font-semibold text-sm">${escapeHTML(f.name||"Unnamed food")}</span>${brandText}</div><div class="text-xs muted mt-1">${detail}</div></div><div class="flex gap-1 shrink-0"><button type="button" class="primary px-3 py-2 text-xs" data-library-action="add-saved" data-saved-food-id="${escapeHTML(id)}">Log</button><button type="button" class="secondary px-3 py-2 text-xs" data-library-action="edit-saved" data-saved-food-id="${escapeHTML(id)}">Edit</button>${f._recipeIngredient?"":`<button type="button" class="text-red-400 px-2" data-library-action="delete-saved" data-food-id="${escapeHTML(id)}" aria-label="Delete ${escapeHTML(f.name)}">×</button>`}</div></div></div>`;
-  return `<button type="button" class="secondary w-full text-left p-3 mb-2" data-library-action="select" data-food-index="${item.index}"><div class="flex justify-between gap-3"><div class="min-w-0"><div class="food-title-line"><span class="font-semibold text-sm">${escapeHTML(f.name||"Unnamed food")}</span>${brandText}</div><div class="text-xs muted mt-1">${detail}</div></div><div class="text-right shrink-0"><div class="font-bold">${fmtWhole(f.calories)}</div><div class="text-xs muted">kcal</div><div class="text-xs text-blue-300 mt-2">Select ›</div></div></div></button>`;
- };
- if(foodBrowseMode==="saved"){
-  document.getElementById("foodLibrarySummary").textContent=`${saved.length} saved ${saved.length===1?"food":"foods"}`;
-  root.innerHTML=saved.length?saved.map(card).join(''):'<div class="panel p-4 text-sm muted">No saved foods match this search.</div>';
- }else{
-  document.getElementById("foodLibrarySummary").textContent=`${saved.length} saved · ${recent.length} recent`; 
-  const group=(label,rows)=>rows.length?`<section class="panel p-3 mb-4"><h3 class="font-semibold text-sm mb-3">${label} <span class="text-xs muted font-normal">(${rows.length})</span></h3>${rows.map(card).join("")}</section>`:"";
-  root.innerHTML=group("My saved foods",saved)+group("Recent foods",recent)+(saved.length||recent.length?"":'<div class="panel p-4 text-sm muted">No saved or recent foods match this search.</div>');
- }
+ const matches=raw?localFoodCandidates(query,brand):myFoods;
+ const starredCount=matches.filter(food=>food.starred).length;
+ const shown=foodBrowseFilter==="starred"?matches.filter(food=>food.starred):matches;
+ const chip=(key,label,n)=>`<button type="button" class="food-library-tab" aria-pressed="${foodBrowseFilter===key}" onclick="setFoodBrowseFilter('${key}')">${label} <span class="food-library-tab-count">${n}</span></button>`;
+ const tabsHost=document.getElementById("foodLibraryTabs");
+ if(tabsHost)tabsHost.innerHTML=myFoods.length?`<div class="food-library-tabs" role="group" aria-label="Show">${chip("all","All",matches.length)}${chip("starred","Starred",starredCount)}</div>`:"";
+ document.getElementById("foodLibrarySummary").textContent="";
+ const empty=!myFoods.length?"Foods you log, save or star appear here."
+  :foodBrowseFilter==="starred"&&!raw?"No starred foods yet. Tap ☆ on a food to star it."
+  :"No foods in My foods match this search.";
+ root.innerHTML=shown.length?`<section class="food-library-group food-library-group-tabbed">${shown.map(food=>myFoodRowMarkup(food,"library")).join("")}</section>`:`<div class="text-sm muted py-3">${empty}</div>`;
 }
-function selectFoodBrowseResult(index){
- const item=foodBrowseMatches[index];if(!item)return;
- const food={...item.food};delete food._localKind;delete food._label;delete food._searchScore;delete food._brandMatch;delete food._recipeIngredient;delete food._recipeMealId;delete food._recipeIngredientId;delete food._recipeMealName;delete food._collectionSortTime;
- closeFoodBrowse();openFoodModal(false,food);
- document.getElementById("foodModalTitle").textContent=item.kind==="saved"?"Review saved food":item.kind==="shared"?"Review shared food":"Review recent food";
+// A star on a search result adds that food to My foods (or updates its star).
+function toggleSearchResultStar(scope,index){
+ const state=geminiResultsForScope(scope),food=state.matches[index];if(!food)return;
+ let record=myFoodByIdentity(food);
+ if(record)record=setMyFoodStarred(record,!record.starred);
+ else{
+  const data={...food};for(const key of Object.keys(data))if(key.startsWith("_"))delete data[key];
+  record=saveMyFoodDefinition(data,{origin:myFoodOriginForData(food)});record=setMyFoodStarred(record,true);
+ }
+ myFoodsChanged();rerenderGeminiScope(scope);
 }
-document.getElementById("foodLibraryList").addEventListener("click",event=>{
- const button=event.target.closest("button[data-library-action]");if(!button)return;
- const action=button.dataset.libraryAction;
- if(action==="select"){selectFoodBrowseResult(Number(button.dataset.foodIndex));return}
- const id=decodeURIComponent(button.dataset.foodId||"");
- if(action==="add-saved"){
-  const savedId=decodeURIComponent(button.dataset.savedFoodId||"");
-  const food=savedFoodCollectionCandidates().find(item=>String(item.id??"")===savedId);closeFoodBrowse();
-  if(food){if(food._recipeIngredient)logRecipeIngredientFood(food);else useSavedFood(food.id)}
- }
- else if(action==="edit-saved"){
-  const savedId=decodeURIComponent(button.dataset.savedFoodId||"");
-  const food=savedFoodCollectionCandidates().find(item=>String(item.id??"")===savedId);closeFoodBrowse();
-  if(food){if(food._recipeIngredient)editRecipeIngredientSource(food);else editSavedFood(food.id)}
- }
- else if(action==="delete-saved"){deleteSavedFood(id);renderFoodBrowse()}
- else if(action==="add-recent"||action==="edit-recent"){
-  const item=foodBrowseMatches[Number(button.dataset.foodIndex)];if(!item||item.kind==="saved")return;
-  closeFoodBrowse();
-  if(action==="add-recent")openRecentFoodEntry(item.food);else editRecentFood(item.food);
- }
+document.addEventListener("click",event=>{
+ const star=event.target instanceof Element?event.target.closest("[data-search-star]"):null;if(!star)return;
+ event.preventDefault();toggleSearchResultStar(star.dataset.searchScope||"main",Number(star.dataset.searchStar));
 });
-
 function renderFoodSearch(){
  const rawQuery=document.getElementById("foodSearchInput").value.trim();
  document.getElementById("quickLogPanel")?.classList.toggle("is-searching",!!rawQuery);
  const parsed=parseCombinedFoodQuery(rawQuery),query=parsed.foodQuery||rawQuery,brand=parsed.brandQuery;
  if(displayedOnlineContext==="main"&&displayedOnlineQuery&&foodSearchNorm(displayedOnlineQuery)!==foodSearchNorm(rawQuery)){onlineFoodSearchMatches=[];onlineFoodSearchMeta={market:"",marketCode:"",citations:[],};displayedOnlineQuery="";displayedOnlineBrand="";document.getElementById("foodSearchOnline").innerHTML="";const scroller=document.getElementById("foodSearchResultsScroll");if(scroller)scroller.scrollTop=0;}
  const status=document.getElementById("foodSearchStatus");
- if(!navigator.onLine&&rawQuery)setFoodSearchStatus("Offline: searching saved foods, recent history, and meal ingredients only.");
+ if(!navigator.onLine&&rawQuery)setFoodSearchStatus("Offline: searching My foods only.");
  else if(!rawQuery){status.classList.add("hidden");status.textContent=""}
  localFoodSearchMatches=rawQuery?localFoodCandidates(query,brand).slice(0,18):recentFoodCandidates(20);
  const root=document.getElementById("foodSearchLocal");
  if(!rawQuery){
-  if(!localFoodSearchMatches.length){root.innerHTML='<p class="text-sm muted">Recently logged foods will appear here.</p>';return}
-  root.innerHTML=`<div class="mb-2 text-xs font-bold muted uppercase tracking-wide">Recently logged</div>${localFoodSearchMatches.map((f,i)=>foodResultCard(f,i,"local")).join("")}`;
+  root.innerHTML=localFoodSearchMatches.length?`<div class="mb-2 text-xs font-bold muted uppercase tracking-wide">Recently logged</div>${localFoodSearchMatches.map(food=>myFoodRowMarkup(food,"search")).join("")}`:'<p class="text-sm muted">Recently logged foods will appear here.</p>';
   return;
  }
- if(!localFoodSearchMatches.length){root.innerHTML="";return}
- const savedRows=localFoodSearchMatches.map((f,i)=>({f,i})).filter(x=>x.f._localKind==="saved");
- const recentRows=localFoodSearchMatches.map((f,i)=>({f,i})).filter(x=>x.f._localKind==="recent");
- const group=(label,rows)=>rows.length?`<div class="mb-3"><div class="text-xs font-bold muted uppercase tracking-wide mb-2">${label}</div>${rows.map(({f,i})=>foodResultCard(f,i,"local",brand)).join("")}</div>`:"";
- // Recent foods retain first priority; recipe snapshots share the saved-food group.
- root.innerHTML=group("Recent foods",recentRows)+group("My saved foods",savedRows);
-}
-
-function foodResultCard(food,index,kind,brandQuery=""){
- const brand=food.brand?`<span class="food-brand-inline">· ${escapeHTML(food.brand)}</span>`:"";
- const source=food.sourceLabel||food._label||food.source||"Online result";
- const basis=food.serving||"per serving";
- const freshness=foodFreshnessLabel(food);
- const completeness=food.source==="Open Food Facts"&&food.completeness>0?` · record ${Math.round(food.completeness*100)}% complete` :"";
- const scans=Number(food.uniqueScans)||0;
- const popularity=scans>=1000?` · ${fmt(scans)} scans`:scans>=20?` · ${fmt(scans)} scans`:"";
- const details=`${escapeHTML(source)} · ${escapeHTML(basis)}${freshness?" · "+escapeHTML(freshness):""}${completeness}${popularity}`;
- return `<button type="button" class="secondary w-full text-left p-3 mb-2" onclick="selectFoodSearchResult('${kind}',${index})"><div class="flex justify-between gap-3"><div class="min-w-0"><div class="food-title-line"><span class="font-semibold text-sm">${escapeHTML(food.name||"Unnamed food")}</span>${brand}</div><div class="text-xs muted mt-1">${details}</div><div class="text-xs muted mt-2">${macroInlineMarkup(food)}</div></div><div class="text-right shrink-0"><div class="font-bold">${fmtWhole(food.calories)}</div><div class="text-xs muted">kcal</div><div class="text-xs accent mt-2">Select ›</div></div></div></button>`;
+ root.innerHTML=localFoodSearchMatches.length?`<div class="mb-3"><div class="text-xs font-bold muted uppercase tracking-wide mb-2">My foods</div>${localFoodSearchMatches.map(food=>myFoodRowMarkup(food,"search")).join("")}</div>`:"";
 }
 function selectFoodSearchResult(kind,index){
- const isLocal=kind==="local",food=isLocal?localFoodSearchMatches[index]:onlineFoodSearchMatches[index];if(!food)return;
+ const food=onlineFoodSearchMatches[index];if(!food)return;
  if(kind==="browse-online")closeFoodBrowse();
  const diagnosticId=String(food._foodSearchDiagnosticId||"");
  if(diagnosticId)recordFoodSearchTrace(diagnosticId,{client:{selectedResult:{foodName:food.name||"",brand:food.brand||"",source:food.source||"",sourceUrl:food._usdaSourceUrl||food.sourceUrl||"",serving:food.serving||"",servingGrams:food.servingGrams||0,nutrition:{calories:food.calories,protein:food.protein,carbs:food.carbs,fat:food.fat}}}});
  const data={...food};delete data._localKind;delete data._label;delete data._searchScore;delete data._brandMatch;delete data._cardPortion;for(const key of Object.keys(data))if(key.startsWith("_gemini"))delete data[key];
  const openEditor=()=>openFoodModal(false,data);
  if(kind==="browse-online")openEditor();else openFromQuickLogSearch(openEditor);
- if(!isLocal)applyFoodResultPortionChoice(food);
- document.getElementById("foodModalTitle").textContent=isLocal?(food._localKind==="saved"?"Review saved food":food._localKind==="ingredient"?"Review recipe ingredient":food._localKind==="shared"?"Review shared food":"Review recent food"):`Review ${food.sourceLabel||"online result"}`;
+ applyFoodResultPortionChoice(food);
+ document.getElementById("foodModalTitle").textContent=`Review ${food.sourceLabel||"online result"}`;
 }
 function setFoodSearchStatus(text,targetId="foodSearchStatus"){const el=document.getElementById(targetId);if(el){el.textContent=text;el.classList.remove("hidden")}}
 function getFdcNutrient(food,ids,names){
@@ -3306,6 +3508,7 @@ function mapUSDAFood(food){
   fdcId:food.fdcId||null,dataType,gtinUpc:food.gtinUpc||"",updatedAt:food.modifiedDate||food.publicationDate||food.publishedDate||food.availableDate||"",discontinuedDate:food.discontinuedDate||""};
 }
 async function searchUSDA(query,dataTypes=["Branded"],pageSize=50){
+ if(window.MACROTRACK_ISOLATED_COPY)throw new Error("Online USDA search is disabled in this isolated offline copy.");
  const res=await fetch(`https://api.nal.usda.gov/fdc/v1/foods/search?api_key=${encodeURIComponent(getUSDAApiKey())}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query,pageSize,pageNumber:1,dataType:dataTypes})});
  if(!res.ok)throw new Error(`USDA search returned ${res.status}`);
  const json=await res.json();return (json.foods||[]).map(mapUSDAFood).filter(f=>f.name);
@@ -3324,6 +3527,7 @@ function mapOFFProduct(product){
   stores:product.stores||"",retailer:product.stores||"",storesTags:product.stores_tags||[],brandsTags:product.brands_tags||[],updatedAt:product.last_modified_t?new Date(Number(product.last_modified_t)*1000).toISOString():"",createdAt:product.created_t?new Date(Number(product.created_t)*1000).toISOString():""};
 }
 async function searchOpenFoodFacts(query){
+ if(window.MACROTRACK_ISOLATED_COPY)throw new Error("Online Open Food Facts search is disabled in this isolated offline copy.");
  const params=new URLSearchParams({search_terms:query,search_simple:"1",action:"process",json:"1",page_size:"50",sort_by:"popularity_key",fields:"code,product_name,product_name_en,brands,brands_tags,stores,stores_tags,quantity,serving_size,serving_quantity,nutriments,completeness,unique_scans_n,last_modified_t,created_t"});
  const res=await fetch(`https://world.openfoodfacts.org/cgi/search.pl?${params.toString()}`,{headers:{"Accept":"application/json"}});
  if(!res.ok)throw new Error(`Open Food Facts returned ${res.status}`);
@@ -3659,7 +3863,7 @@ function geminiFoodCardMarkup(food,index,scope){
   const addBrand=food.brand?`<span class="food-brand-inline">· ${escapeHTML(food.brand)}</span>`:"";
   return `<article class="ql-food-card meal-gemini-food-result"><div class="ql-food-main"><div class="food-title-line"><span class="ql-food-name">${escapeHTML(food.name||"Food")}</span>${addBrand}</div><div class="ql-food-meta"><strong>${calories}</strong> kcal · ${escapeHTML(basis)} · ${macros}</div>${foodMacroBarMarkup(scaled)}${foodSearchPortionChipsMarkup(food,index,scope,recommended)}</div><div class="ql-food-actions gemini-food-actions"><button type="button" class="ql-log-button" onclick="${action}" aria-label="Add ${escapeHTML(food.name||"food")}">Add</button>${customize}</div>${panel}</article>`;
  }
- return `<article class="gemini-food-result"><div class="gemini-food-main"><div class="font-semibold text-sm break-words">${escapeHTML(food.name||"Food")}${brand}</div><div class="gemini-food-sub">${escapeHTML(basis)} · ${calories} kcal</div><div class="gemini-food-macros">${macros}</div>${foodSearchPortionChipsMarkup(food,index,scope,recommended)}</div><div class="gemini-food-actions"><button type="button" class="primary gemini-food-action" onclick="${action}">Use</button>${customize}</div>${panel}</article>`;
+ return `<article class="gemini-food-result"><div class="gemini-food-main"><div class="font-semibold text-sm break-words">${escapeHTML(food.name||"Food")}${brand}</div><div class="gemini-food-sub">${escapeHTML(basis)} · ${calories} kcal</div><div class="gemini-food-macros">${macros}</div>${foodSearchPortionChipsMarkup(food,index,scope,recommended)}</div><div class="gemini-food-actions">${myFoodStarButtonMarkup(myFoodByIdentity(food)||{name:food.name},`data-search-star="${index}" data-search-scope="${scope}"`)}<button type="button" class="primary gemini-food-action" onclick="${action}">Use</button>${customize}</div>${panel}</article>`;
 }
 // Badge info bubble: the Worker's reason and what to check; results from an older Worker
 // or the web lookup fall back to a short tier explanation.
@@ -3689,7 +3893,7 @@ function renderGeminiFoodResults(targetId,context,results,meta,noMatchText=""){
  const market=String(meta?.market||"").trim();
  const heading=context==="meal"?"Food ingredients":"Food search results";
  const emptyState=results.length?"":`<div class="text-sm muted py-3">${escapeHTML(noMatchText||"No reliable match found. Try a more specific name or enter the food manually.")}</div>`;
- const widerEligible=context==="main"&&meta?.providerMode==="auto"&&meta?.providerPath==="automatic_usda";
+ const widerEligible=!window.MACROTRACK_ISOLATED_COPY&&context==="main"&&meta?.providerMode==="auto"&&meta?.providerPath==="automatic_usda";
  // 2.18.25: automatic search never waits on web research. Two optional
  // lookups follow the results: Google in the browser (instant; values are
  // typed in by hand) and the AI lookup (15-40 s; fills the values in).
@@ -3701,10 +3905,11 @@ function renderGeminiFoodResults(targetId,context,results,meta,noMatchText=""){
  renderGeminiSources(root,meta,context);
 }
 function openFoodSearchGoogle(){
+ if(window.MACROTRACK_ISOLATED_COPY){showToast("Online search is disabled in this isolated offline copy. Add the food manually.");return;}
  const query=String(onlineFoodSearchMeta?.query||document.getElementById(geminiSearchTargets("main").input)?.value||"").trim().slice(0,160);
  if(!query)return;
- // Ask for the full label (fats, sodium, fiber, sugars, cholesterol), not just calories and macros.
- window.open(`https://www.google.com/search?q=${encodeURIComponent(`${query} full nutrition facts saturated fat sodium fiber sugar cholesterol`)}`,"_blank","noopener");
+ // Ask for every nutrient on the "View full nutrition details" page, not just calories and macros.
+ window.open(`https://www.google.com/search?q=${encodeURIComponent(`${query} full nutrition facts every nutrient: calories, protein, carbs, total fat, saturated fat, trans fat, monounsaturated fat, polyunsaturated fat, cholesterol, sodium, salt, potassium, fiber, total sugars, added sugars, vitamin A, vitamin C, calcium, iron`)}`,"_blank","noopener");
 }
 function geminiResultsForScope(scope){
  if(scope==="meal")return {matches:mealGeminiFoodSearchMatches,meta:mealGeminiFoodSearchMeta,target:"mealIngredientGeminiResults",context:"meal"};
@@ -3828,9 +4033,8 @@ function prepareFoodSearchResumeUI(context,query){
  const target=geminiSearchTargets(context),input=document.getElementById(target.input);
  if(!input||!document.getElementById(target.button)||!document.getElementById(target.root))return false;
  if(context==="library"){
-  foodBrowseMode="all";
   const screen=document.getElementById("foodLibraryScreen"),title=document.getElementById("foodLibraryTitle"),online=document.getElementById("foodLibraryOnlineResults"),onlineButton=document.getElementById("foodLibraryOnlineSearchButton");
-  if(title)title.textContent="Browse foods";input.placeholder="Search foods…";
+  if(title)title.textContent="My foods";input.placeholder="Search my foods…";
   if(online)online.classList.remove("hidden");if(onlineButton)onlineButton.classList.remove("hidden");if(screen)screen.classList.remove("hidden");
  }
  if(!input.value.trim())input.value=query;
@@ -3882,7 +4086,7 @@ async function searchGeminiFoods(context="main",retryOfRequestId="",searchOption
  const query=String(input.value||"").trim(),queryKey=foodSearchNorm(query);
  if(query.length<2){updateStatus("Enter at least two characters.");return}
  if(query.length>160){updateStatus("Keep the search under 160 characters.");return}
- if(!navigator.onLine){updateStatus("Offline. Your saved and recent foods are still available.");return}
+ if(!navigator.onLine){updateStatus("Offline. My foods are still available.");return}
  const now=Date.now();if(now-lastOnlineSearchAt<2500&&!searchOptions?.wider){updateStatus("Please wait a moment before searching again.");return}
  if(context==="main"&&typeof activeUSDAFoodPortionPrefetchController!=="undefined"&&activeUSDAFoodPortionPrefetchController){try{activeUSDAFoodPortionPrefetchController.abort()}catch{}activeUSDAFoodPortionPrefetchController=null}
  const requestToken=++onlineSearchRequestToken;
@@ -3909,7 +4113,7 @@ async function searchGeminiFoods(context="main",retryOfRequestId="",searchOption
  try{
   try{await sharedDeviceCredentialsReady}catch{}
   if(requestToken!==onlineSearchRequestToken)return;
-  if(!geminiReadyConfig())throw new Error("Enable online food search and check its connection in Settings.");
+  if(!geminiReadyConfig())throw new Error("Online food search is disabled in this isolated offline copy. Add foods manually or use foods already in the diary.");
   const requestOptions={method:"POST",headers:{"Content-Type":"application/json","X-MacroTrack-Search-ID":searchDiagnosticId,"X-MacroTrack-Session-ID":getFoodSearchAffinityId(),"X-MacroTrack-Diagnostics":"full"},body:JSON.stringify({query,marketOverride:loadGeminiSettings().marketOverride||"",providerMode:requestProviderMode})};
   if(controller)requestOptions.signal=controller.signal;
   const response=await cloudWorkerRequest("/food-search",requestOptions);
@@ -4010,7 +4214,7 @@ document.addEventListener("visibilitychange",()=>{
 });
 window.addEventListener("offline",()=>{
  if(onlineSearchActive&&["main","library"].includes(onlineSearchActive.context))cancelFoodSearch(onlineSearchActive.context,{preservePending:true,silent:true,status:"Search paused while offline. It will resume when your connection returns."});
- setFoodSearchStatus("Offline: searching saved foods, recent history, and meal ingredients only.");
+ setFoodSearchStatus("Offline: searching My foods only.");
  setFoodSearchStatus("Offline: online food search is unavailable.","foodLibraryOnlineStatus");
 });
 
@@ -4078,7 +4282,7 @@ function geminiConfigForActivation(requireEnabled=false){
  }catch{return null}
  return cfg;
 }
-function geminiReadyConfig(){return geminiConfigForActivation(true)}
+function geminiReadyConfig(){return window.MACROTRACK_ISOLATED_COPY?null:geminiConfigForActivation(true)}
 function geminiActivationConfig(){return geminiConfigForActivation(false)}
 const LABEL_READER_MODE_KEY="macrotrack_label_reader_mode_v1";
 function getLabelReaderMode(){
@@ -4558,7 +4762,7 @@ async function scanLabelLocal(file,inputElement){
  bar.style.width="0%";
 
  try{
-  if(!window.Tesseract)throw new Error("OCR library unavailable. Check your internet connection.");
+  if(!window.Tesseract)throw new Error("OCR is unavailable in this isolated offline copy.");
 
   // Decode the original photo once, then downscale to a bounded working bitmap.
   if(typeof createImageBitmap==="function"){
@@ -5445,7 +5649,7 @@ function renderNutritionDetails(){
 }
 
 // ---------------- PRIVATE TROUBLESHOOTING LOG ----------------
-const DIAG_KEY="macrotrack_diagnostics_v1",APP_VERSION="2.18.43";
+const DIAG_KEY="macrotrack_diagnostics_v1",APP_VERSION="2.18.57";
 // App, service worker and Cloudflare Worker ship under one MacroTrack release version.
 // Render locally: the footer must not make a network request just to display the version.
 const appVersionFooter=document.getElementById("appVersionFooter");
@@ -5715,7 +5919,7 @@ function downloadDiagnostics(){
    online:navigator.onLine,screen:{width:screen.width,height:screen.height,pixelRatio:devicePixelRatio||1},
    viewport:{width:innerWidth,height:innerHeight},timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||""
   },
-  storageCounts:{diaryEntries:foods.length,savedFoods:savedFoods.length,recentFoods:recentFoods.length,weightEntries:weightEntries.length,cycleEntries:cycleEntries.length},
+  storageCounts:{diaryEntries:foods.length,myFoods:myFoods.length,starredFoods:myFoods.filter(food=>food.starred).length,weightEntries:weightEntries.length,cycleEntries:cycleEntries.length},
   events:diagnosticEvents
  };
  const blob=new Blob([JSON.stringify(report,null,2)],{type:"application/json"});
@@ -5819,14 +6023,14 @@ function fillOtherNutrientGoalFields(values=defaultOtherNutrientGoals){
 function fillEnergyModelInputFields(values=energyModelInputs){
  const c=normalizeEnergyModelInputs(values),set=(id,value)=>{const el=document.getElementById(id);if(el)el.value=value===null||value===undefined?"":String(value)};
  set("energyModelAgeYears",c.ageYears);set("energyModelHeightCm",c.heightCm);set("energyModelSexParameterization",c.modelSexParameterization);
- set("energyModelPal",c.physicalActivityLevel);set("energyModelBodyFatPercent",c.initialBodyFatPercent);set("energyModelBodyFatDate",c.initialBodyFatMeasurementDate);
+ set("energyModelBodyFatPercent",c.initialBodyFatPercent);set("energyModelBodyFatDate",c.initialBodyFatMeasurementDate);
  set("energyModelMeasuredRmr",c.measuredRestingMetabolicRateKcalPerDay);set("energyModelMeasuredRmrDate",c.measuredRestingMetabolicRateDate);set("energyModelCarbPercent",Math.round(c.baselineCarbohydrateEnergyFraction*100));
  updateEnergyModelInputStatus(c);
 }
 function readEnergyModelInputFields(){
  const readNumber=(id)=>{const raw=document.getElementById(id)?.value.trim()??"";if(raw==="")return null;const value=Number(raw);return Number.isFinite(value)?value:NaN};
  const sex=document.getElementById("energyModelSexParameterization")?.value||null;
- const config={schemaVersion:1,ageYears:readNumber("energyModelAgeYears"),heightCm:readNumber("energyModelHeightCm"),modelSexParameterization:sex,physicalActivityLevel:readNumber("energyModelPal"),initialBodyFatPercent:readNumber("energyModelBodyFatPercent"),initialBodyFatMeasurementDate:document.getElementById("energyModelBodyFatDate")?.value||null,measuredRestingMetabolicRateKcalPerDay:readNumber("energyModelMeasuredRmr"),measuredRestingMetabolicRateDate:document.getElementById("energyModelMeasuredRmrDate")?.value||null,baselineCarbohydrateEnergyFraction:readNumber("energyModelCarbPercent")/100,updatedAt:new Date().toISOString()};
+ const config={schemaVersion:2,ageYears:readNumber("energyModelAgeYears"),heightCm:readNumber("energyModelHeightCm"),modelSexParameterization:sex,initialBodyFatPercent:readNumber("energyModelBodyFatPercent"),initialBodyFatMeasurementDate:document.getElementById("energyModelBodyFatDate")?.value||null,measuredRestingMetabolicRateKcalPerDay:readNumber("energyModelMeasuredRmr"),measuredRestingMetabolicRateDate:document.getElementById("energyModelMeasuredRmrDate")?.value||null,baselineCarbohydrateEnergyFraction:readNumber("energyModelCarbPercent")/100,updatedAt:new Date().toISOString()};
  if(document.getElementById("energyModelCarbPercent")?.value.trim()==="")config.baselineCarbohydrateEnergyFraction=0.5;
  const errors=energyModelInputValidationErrors(config);
  if(errors.length){showToast("Energy model inputs: "+errors[0]);return null;}
@@ -5834,18 +6038,15 @@ function readEnergyModelInputFields(){
 }
 function updateEnergyModelInputStatus(values=energyModelInputs){
  const el=document.getElementById("energyModelInputStatus");if(!el)return;
- const calibrationMissing=energyModelDynamicCalibrationInputsMissing(values),forwardMissing=energyModelForwardSimulationInputsMissing(values);
- if(calibrationMissing.length){el.textContent="Not ready for dynamic calibration. Missing: "+calibrationMissing.join(", ")+". No values are inferred.";return;}
- const warnings=[],pal=values.physicalActivityLevel;
- if(pal!==null&&(pal<1.4||pal>2.5))warnings.push("Configured PAL is outside NIDDK's typical 1.4–2.5 range; verify the value.");
- if(values.ageYears<18||values.ageYears>98)warnings.push("The Silva initial-fluid reference sample covered ages 18–98; simulation will be unavailable outside that range.");
- if(values.initialBodyFatPercent===null&&values.ageYears>65)warnings.push("The Hall/Jackson body-fat regression sample covered ages 17–65; a dated measured body-fat value will be required.");
- if(values.measuredRestingMetabolicRateKcalPerDay===null&&(values.ageYears<19||values.ageYears>78))warnings.push("The Mifflin–St Jeor source sample covered ages 19–78; a dated measured RMR will be required.");
- const readiness=forwardMissing.length?"Ready for dynamic calibration; PAL will be fitted from the selected diary and weight period. A configured PAL is still required for a standalone forward simulation.":"Ready for dynamic calibration and standalone forward simulation.";
- el.textContent=[readiness,...warnings].join(" ");
+ const missing=energyModelProfileInputsMissing(values);
+ if(missing.length){el.textContent="Missing: "+missing.join(", ")+". The maintenance estimate starts with a wider range.";return;}
+ const warnings=[];
+ if(values.initialBodyFatPercent===null&&values.ageYears>65)warnings.push("Body-fat regression covers ages 17–65; a measured value is better.");
+ if(values.measuredRestingMetabolicRateKcalPerDay===null&&(values.ageYears<19||values.ageYears>78))warnings.push("Mifflin–St Jeor covers ages 19–78; a measured RMR is better.");
+ el.textContent=["Used for the maintenance estimate's starting point.",...warnings].join(" ");
 }
 function resetEnergyModelInputFields(){
- for(const id of ["energyModelAgeYears","energyModelHeightCm","energyModelPal","energyModelBodyFatPercent","energyModelBodyFatDate","energyModelMeasuredRmr","energyModelMeasuredRmrDate"])document.getElementById(id).value="";
+ for(const id of ["energyModelAgeYears","energyModelHeightCm","energyModelBodyFatPercent","energyModelBodyFatDate","energyModelMeasuredRmr","energyModelMeasuredRmrDate"])document.getElementById(id).value="";
  document.getElementById("energyModelSexParameterization").value="";document.getElementById("energyModelCarbPercent").value="50";
  updateEnergyModelInputStatus(defaultEnergyModelInputs());
 }
@@ -6049,7 +6250,8 @@ function workoutAnalyticsForRange(start,end,entries=workoutEntries,types=workout
   weeks.push({start:weekStart,end:weekEnd,rangeStart:bucketStart,rangeEnd:bucketEnd,count});
   weekStart=addIsoDays(weekStart,7);
  }
- const count=dates.length,activeWeeks=weeks.filter(week=>week.count>0).length,average=days>=7?count*7/days:null;
+ // Per week: the overall rate, or with the Median switch the median of the whole Monday weeks in range.
+ const fullWeeks=weeks.filter(week=>week.rangeStart===week.start&&week.rangeEnd===week.end),count=dates.length,activeWeeks=weeks.filter(week=>week.count>0).length,average=days<7?null:analyticsUseMedian&&fullWeeks.length?medianValue(fullWeeks.map(week=>week.count)):count*7/days;
  const distribution=[...typeCounts.values()].sort((a,b)=>b.count-a.count||a.name.localeCompare(b.name));
  return {start,end,days,count,activeWeeks,average,dates,weeks,distribution};
 }
@@ -6088,7 +6290,7 @@ function renderWorkoutComparison(start,end,metrics){
  if(rangeLabel)rangeLabel.textContent=analyticsFormatDateRange(previousRange.start,previousRange.end);
  const rows=[
   ["Workout days",metrics.count,previous.count,workoutComparisonDelta(metrics.count,previous.count,0,delta=>Math.abs(delta)===1?" day":" days"),"workoutDays"],
-  ["Average per week",currentAverage===null?"—":currentAverage.toFixed(1),previousAverage===null?"—":previousAverage.toFixed(1),currentAverage===null||previousAverage===null?"—":workoutComparisonDelta(currentAverage,previousAverage,1," / wk"),"weeklyAverage"],
+  [`${analyticsCentreWord()} per week`,currentAverage===null?"—":currentAverage.toFixed(1),previousAverage===null?"—":previousAverage.toFixed(1),currentAverage===null||previousAverage===null?"—":workoutComparisonDelta(currentAverage,previousAverage,1," / wk"),"weeklyAverage"],
   ["Active weeks",metrics.activeWeeks,previous.activeWeeks,workoutComparisonDelta(metrics.activeWeeks,previous.activeWeeks,0,delta=>Math.abs(delta)===1?" week":" weeks"),"activeWeeks"]
  ];
  host.innerHTML=`<div class="workout-comparison-row workout-comparison-head" role="row"><span role="columnheader">Metric</span><span class="number" role="columnheader">Current</span><span class="number" role="columnheader">Previous</span><span class="number" role="columnheader">Change</span></div>${rows.map(([label,current,prior,delta,key])=>`<div class="workout-comparison-row" role="row" data-workout-metric="${key}" data-current="${current}" data-previous="${prior}"><span class="metric" role="rowheader">${label}</span><span class="number" role="cell">${current}</span><span class="number" role="cell">${prior}</span><span class="number" role="cell">${delta}</span></div>`).join("")}`;
@@ -6100,7 +6302,7 @@ function renderWorkoutStats(){
  if(!validIsoDate(start)||!validIsoDate(end)||start>end){if(rangeLabel)rangeLabel.textContent="Invalid date range";host.innerHTML='<div class="text-sm muted py-4">Choose a valid date range to view workout activity.</div>';renderWorkoutWeeklyActivity(null);renderWorkoutDistribution(null);renderWorkoutComparison(start,end,null);return;}
  const metrics=workoutAnalyticsForRange(start,end);
  if(rangeLabel)rangeLabel.textContent=analyticsFormatDateRange(start,end);
- host.innerHTML=`<div class="workout-stat"><div class="value" data-analytics-value-key="training-days">${metrics.count}</div><div class="label">Workout days</div></div><div class="workout-stat"><div class="value" data-analytics-value-key="training-weeks">${metrics.activeWeeks}</div><div class="label">Active weeks</div></div><div class="workout-stat"><div class="value" data-analytics-value-key="training-average">${metrics.average===null?"—":metrics.average.toFixed(1)}</div><div class="label">Average per week</div></div>`;
+ host.innerHTML=`<div class="workout-stat"><div class="value" data-analytics-value-key="training-days">${metrics.count}</div><div class="label">Workout days</div></div><div class="workout-stat"><div class="value" data-analytics-value-key="training-weeks">${metrics.activeWeeks}</div><div class="label">Active weeks</div></div><div class="workout-stat"><div class="value" data-analytics-value-key="training-average">${metrics.average===null?"—":metrics.average.toFixed(1)}</div><div class="label">${analyticsCentreWord()} per week</div></div>`;
  renderWorkoutWeeklyActivity(metrics);renderWorkoutDistribution(metrics);renderWorkoutComparison(start,end,metrics);renderWorkoutHeatmap(start,end);animateAnalyticsDataValues(document.getElementById("workoutScreen"));animateAnalyticsChartElements(document.getElementById("workoutScreen"));
 }
 // Calendar heat-map: one column per week, one cell per day; filled cells are workout days.
@@ -6192,7 +6394,9 @@ function setWeightManagementView(open){weightManagementOpen=!!open;document.getE
 function toggleWeightManagement(){setWeightManagementView(!weightManagementOpen);if(!weightManagementOpen)renderAnalyticsScreen()}
 function openWeightScreen(){resetWeightForm();openAnalyticsScreen("weight",{management:true})}
 function closeWeightScreen(){closeAnalyticsScreen()}
-function setWeightChartUnit(unit){const next=unit==="kg"?"kg":"lb";const control=document.getElementById("weightChartUnit");if(control)control.value=next;macroTrackIsolatedStorage.setItem("macrotrack_weight_chart_unit_v1",next);renderWeightScreen()}
+function setWeightChartUnit(unit){const next=unit==="kg"?"kg":"lb";const control=document.getElementById("weightChartUnit");if(control)control.value=next;try{macroTrackIsolatedStorage.setItem("macrotrack_weight_chart_unit_v1",next)}catch{}document.getElementById("analyticsUnitToggle")?.setAttribute("aria-checked",String(next==="lb"));renderWeightScreen();
+ // The unit switch sits above every Analytics tab; renderWeightScreen already refreshes the Weight tab.
+ if(!document.getElementById("analyticsScreen")?.classList.contains("hidden")&&analyticsActiveTab!=="weight")renderAnalyticsScreen()}
 function setAnalyticsWeightMovingAverage(enabled){analyticsWeightMovingAverage=!!enabled;saveAnalyticsViewPreferences({weightMovingAverage:analyticsWeightMovingAverage});renderAnalyticsScreen()}
 function resetWeightForm(){editingWeightId=null;document.getElementById("weightDate").value=selectedDate;document.getElementById("weightValue").value="";document.getElementById("weightEntryUnit").value=macroTrackIsolatedStorage.getItem("macrotrack_weight_unit_v1")||"lb";const chartUnit=document.getElementById("weightChartUnit"),preferred=macroTrackIsolatedStorage.getItem("macrotrack_weight_chart_unit_v1");if(chartUnit)chartUnit.value=preferred==="kg"?"kg":preferred==="lb"?"lb":document.getElementById("weightEntryUnit").value;document.getElementById("weightNote").value="";document.getElementById("weightFormTitle").textContent="Log weight";document.getElementById("saveWeightButton").textContent="Save weight"}
 function clearWeightForm(){if(!window.confirm("Clear the weight form? Any unsaved weight or note will be discarded."))return false;resetWeightForm();return true}
@@ -6205,15 +6409,15 @@ function saveWeightEntry(){
  if(existingIndex>=0){weightEntries[existingIndex]=entry;weightEntries=weightEntries.filter((x,i)=>i===existingIndex||x.date!==date)}else{const sameDate=weightEntries.findIndex(x=>x.date===date);if(sameDate>=0)weightEntries[sameDate]={...entry,id:weightEntries[sameDate].id};else weightEntries.push(entry)}
  weightEntries.sort((a,b)=>a.date.localeCompare(b.date));macroTrackIsolatedStorage.setItem("macrotrack_weight_unit_v1",unit);persist();resetWeightForm();renderWeightScreen();
 }
-function editWeightEntry(id){const e=weightEntries.find(x=>x.id===id);if(!e)return;editingWeightId=e.id;document.getElementById("weightDate").value=e.date;const unit=e.unitAtEntry||"lb";document.getElementById("weightEntryUnit").value=unit;document.getElementById("weightValue").value=e.valueAtEntry??kgToWeight(e.kg,unit).toFixed(1);document.getElementById("weightNote").value=e.note||"";document.getElementById("weightFormTitle").textContent="Edit weight";document.getElementById("saveWeightButton").textContent="Save changes";document.getElementById("weightValue").focus();renderWeightChart()}
+function editWeightEntry(id){const e=weightEntries.find(x=>x.id===id);if(!e)return;if(e.isSynthetic===true||e.syntheticType==="linear_interpolation"){showToast("Interpolated values are not measured weigh-ins and cannot be edited.");return;}editingWeightId=e.id;document.getElementById("weightDate").value=e.date;const unit=e.unitAtEntry||"lb";document.getElementById("weightEntryUnit").value=unit;document.getElementById("weightValue").value=e.valueAtEntry??kgToWeight(e.kg,unit).toFixed(1);document.getElementById("weightNote").value=e.note||"";document.getElementById("weightFormTitle").textContent="Edit weight";document.getElementById("saveWeightButton").textContent="Save changes";document.getElementById("weightValue").focus();renderWeightChart()}
 function deleteWeightEntry(id){if(!confirm("Delete this weight entry?"))return;weightEntries=weightEntries.filter(x=>x.id!==id);persist();renderWeightScreen();showToast("Weight entry deleted.")}
 function renderWeightScreen(){
- const profileData=analyticsCurrentProfileData(),list=[...profileData.weightEntries].sort((a,b)=>a.date.localeCompare(b.date)),actualList=list.filter(entry=>!analyticsIsSyntheticWeightEntry(entry)),syntheticList=list.filter(analyticsIsSyntheticWeightEntry);
+ const profileData=analyticsCurrentProfileData(),list=[...profileData.weightEntries].sort((a,b)=>a.date.localeCompare(b.date)),actual=list.filter(e=>e.isSynthetic!==true&&e.syntheticType!=="linear_interpolation"),synthetic=list.filter(e=>e.isSynthetic===true||e.syntheticType==="linear_interpolation");
  const stats=document.getElementById("weightStats"),unit=document.getElementById("weightChartUnit").value;
- if(!actualList.length){stats.innerHTML='<div class="tracking-stat"><div class="label">Actual weigh-ins</div><div class="value">0</div></div><div class="tracking-stat"><div class="label">Latest</div><div class="value">—</div></div><div class="tracking-stat"><div class="label">Interpolated</div><div class="value">'+syntheticList.length+'</div></div>'}
- else{const first=actualList[0],last=actualList[actualList.length-1],change=kgToWeight(last.kg-first.kg,unit),roundedChange=Number(change.toFixed(1)),sign=roundedChange>0?"+":"",visibleChange=roundedChange===0?0:change;stats.innerHTML=`<div class="tracking-stat"><div class="label">Actual weigh-ins</div><div class="value">${actualList.length}</div></div><div class="tracking-stat"><div class="label">Latest actual</div><div class="value">${formatWeightDisplay(kgToWeight(last.kg,unit))} ${weightUnitLabel(unit)}</div></div><div class="tracking-stat"><div class="label">Interpolated</div><div class="value">${syntheticList.length}</div></div>`}
- document.getElementById("weightEntryCount").textContent=`${actualList.length} actual · ${syntheticList.length} synthetic interpolations`;
- document.getElementById("weightHistory").innerHTML=list.length?list.slice().reverse().map(e=>{const synthetic=analyticsIsSyntheticWeightEntry(e);return `<div class="tracking-history-row"><div class="min-w-0"><div class="font-semibold">${new Date(e.date+"T12:00:00").toLocaleDateString(undefined,{month:"short",day:"numeric",year:"numeric"})} · ${formatWeightDisplay(kgToWeight(e.kg,unit))} ${weightUnitLabel(unit)}${synthetic?' · Synthetic (not measured)':''}</div>${e.note?`<div class="text-xs muted mt-1">${escapeHTML(e.note)}</div>`:""}</div><div class="tracking-history-actions">${synthetic?'':`<button onclick="editWeightEntry('${escapeHTML(e.id)}')">Edit</button>`}<button onclick="deleteWeightEntry('${escapeHTML(e.id)}')" class="text-red-300">Delete</button></div></div>`}).join(""):'<div class="text-center muted py-5">No weight entries yet.</div>';
+ if(!actual.length){stats.innerHTML='<div class="tracking-stat"><div class="label">Actual entries</div><div class="value">0</div></div><div class="tracking-stat"><div class="label">Latest</div><div class="value">—</div></div><div class="tracking-stat"><div class="label">Change</div><div class="value">—</div></div>'}
+ else{const first=actual[0],last=actual[actual.length-1],change=kgToWeight(last.kg-first.kg,unit),roundedChange=Number(change.toFixed(1)),sign=roundedChange>0?"+":"",visibleChange=roundedChange===0?0:change;stats.innerHTML=`<div class="tracking-stat"><div class="label">Actual entries</div><div class="value">${actual.length}</div></div><div class="tracking-stat"><div class="label">Latest actual</div><div class="value">${formatWeightDisplay(kgToWeight(last.kg,unit))} ${weightUnitLabel(unit)}</div></div><div class="tracking-stat"><div class="label">Actual change</div><div class="value">${sign}${formatWeightDisplay(visibleChange)} ${weightUnitLabel(unit)}</div></div>`}
+ document.getElementById("weightEntryCount").textContent=`${actual.length} actual${synthetic.length?` · ${synthetic.length} synthetic (not measured)`:""}`;
+ document.getElementById("weightHistory").innerHTML=list.length?list.slice().reverse().map(e=>{const isSynthetic=e.isSynthetic===true||e.syntheticType==="linear_interpolation";return `<div class="tracking-history-row"><div class="min-w-0"><div class="font-semibold">${new Date(e.date+"T12:00:00").toLocaleDateString(undefined,{month:"short",day:"numeric",year:"numeric"})} · ${formatWeightDisplay(kgToWeight(e.kg,unit))} ${weightUnitLabel(unit)}${isSynthetic?' · Synthetic (not measured)':''}</div>${e.note?`<div class="text-xs muted mt-1">${escapeHTML(e.note)}</div>`:""}</div><div class="tracking-history-actions">${isSynthetic?'':`<button onclick="editWeightEntry('${escapeHTML(e.id)}')">Edit</button>`}<button onclick="deleteWeightEntry('${escapeHTML(e.id)}')" class="text-red-300">Delete</button></div></div>`}).join(""):'<div class="text-center muted py-5">No weight entries yet.</div>';
  if(!document.getElementById("analyticsScreen")?.classList.contains("hidden")&&analyticsActiveTab==="weight")renderAnalyticsScreen();
 }
 function renderWeightChart(){renderWeightScreen()}
@@ -6270,7 +6474,7 @@ function getCycleEstimateForDate(date,model=getCycleEstimateModel()){
 const CYCLE_PHASES=[{name:"Menstrual",color:"#d95783"},{name:"Follicular",color:"#21b981"},{name:"Ovulatory window",color:"#3b82f6"},{name:"Luteal",color:"#d6a32b"}];
 function trackingYScale(values,unit){const min=Math.min(...values),max=Math.max(...values),pad=Math.max((max-min)*.18,unit==="lb"?1:.5),lo=Math.floor((min-pad)*2)/2,hi=Math.ceil((max+pad)*2)/2||lo+1;return {lo,hi}}
 function renderWeightCycleAnalysis(){
- const host=document.getElementById("weightChart");if(!host)return;const profileData=analyticsCurrentProfileData(),entries=profileData.weightEntries.filter(entry=>!analyticsIsSyntheticWeightEntry(entry)).sort((a,b)=>a.date.localeCompare(b.date)),unit=document.getElementById("weightChartUnit").value,model=getCycleEstimateModel(profileData);
+ const host=document.getElementById("weightChart");if(!host)return;const profileData=analyticsCurrentProfileData(),entries=profileData.weightEntries.filter(e=>e?.isSynthetic!==true&&e?.syntheticType!=="linear_interpolation").slice().sort((a,b)=>a.date.localeCompare(b.date)),unit=document.getElementById("weightChartUnit").value,model=getCycleEstimateModel(profileData);
  const ids={timeline:"weightViewTimeline",cycleDay:"weightViewCycleDay",phase:"weightViewPhase"};document.querySelectorAll(".tracking-view-tab").forEach(btn=>{const active=btn.id===ids[weightCycleView];btn.classList.toggle("active",active);btn.setAttribute("aria-selected",active?"true":"false")});
  document.getElementById("cycleEstimateMeta").textContent=cycleEstimateSummary(model);const legend=document.getElementById("weightCycleLegend");if(legend)legend.innerHTML="";
  if(weightCycleView==="timeline")renderWeightCycleTimeline(host,entries,unit,model,legend);else if(weightCycleView==="cycleDay")renderWeightByCycleDay(host,entries,unit,model,legend);else renderWeightByPhase(host,entries,unit,model,legend);
@@ -6423,7 +6627,7 @@ function initializeAnalyticsViewForActiveProfile(force=false){
  if(!range){preset="all";range=analyticsRangeForPreset("all",analyticsAllDates(profileData),profileData.weightEntries,today())}
  const start=document.getElementById("analyticsStartDate"),end=document.getElementById("analyticsEndDate"),select=document.getElementById("analyticsRangePreset");
  if(start)start.value=range.start;if(end)end.value=range.end;if(select)select.value=preset;
- if(analyticsRangeProfileId!==profileId)analyticsChartRangeZoomStack.length=0;
+ if(analyticsRangeProfileId!==profileId)clearAnalyticsChartRangeHistory();
  analyticsRangeProfileId=profileId;analyticsRangeInitialized=true;
  renderAnalyticsRangePresetAvailability();setAnalyticsRangePresetVisibility();
 }
@@ -6431,50 +6635,7 @@ function analyticsCurrentProfileData(){
  const profile=typeof activeSharedProfile==="function"?activeSharedProfile():null;
  return {profileId:String(profile?.id||"local"),profileName:String(profile?.name||"This device"),foods:Array.isArray(foods)?foods:[],weightEntries:Array.isArray(weightEntries)?weightEntries:[],cycleEntries:Array.isArray(cycleEntries)?cycleEntries:[],workoutEntries:Array.isArray(workoutEntries)?workoutEntries:[],loggingQualityEvents:Array.isArray(loggingQualityEvents)?loggingQualityEvents:[],energyModelInputs:normalizeEnergyModelInputs(energyModelInputs)};
 }
-// Phase D1: deterministic, on-demand stable-weight maintenance estimate.
-// This consumes only the active profile's supplied raw records and Phase A audit events.
-// It intentionally stores no result and never changes diary, weight, goals or profile data.
-const MAINTENANCE_D1_RULES=Object.freeze({
- minimumCalendarDays:180,
- minimumEligibleDiaryCoverage:0.80,
- minimumWeekdayCoverage:0.75,
- minimumWeekendCoverage:0.75,
- maximumWeekdayWeekendCoverageDifference:0.15,
- maximumMissingRunDays:14,
- minimumWeightMeasurementDays:18,
- minimumWeightObservationSpanDays:160,
- maximumWeightMeasurementGapDays:14,
- weightEquivalenceMarginPercent:3,
- intakeHacBandwidthDays:28,
- intakeHacFiniteSampleInflation:1.0,
- weightBootstrapReplicates:399,
- weightBootstrapBlockLength:3,
- weightBootstrapIntervalInflation:1.8,
- weightBootstrapAutocorrelationInflationSlope:2.8
-});
-function maintenanceT95(df){
- const table={3:3.182446,4:2.776445,5:2.570582,6:2.446912,7:2.364624,8:2.306004,9:2.262157,10:2.228139,11:2.200985,12:2.178813,13:2.160369,14:2.144787,15:2.131450,16:2.119905,17:2.109816,18:2.100922,19:2.093024,20:2.085963,21:2.079614,22:2.073873,23:2.068658,24:2.063899,25:2.059539,26:2.055529,27:2.051831,28:2.048407,29:2.045230,30:2.042272};
- const n=Math.max(3,Math.floor(Number(df)||3));return table[n]||1.959964;
-}
-function maintenanceQuantile(sortedValues,p){
- if(!Array.isArray(sortedValues)||!sortedValues.length)return null;
- const position=Math.max(0,Math.min(sortedValues.length-1,(sortedValues.length-1)*p)),lower=Math.floor(position),upper=Math.ceil(position),fraction=position-lower;
- return sortedValues[lower]+(sortedValues[upper]-sortedValues[lower])*fraction;
-}
-function maintenancePearsonLagOne(values){
- if(!Array.isArray(values)||values.length<5)return null;
- const mean=values.reduce((sum,value)=>sum+value,0)/values.length;
- let numerator=0,left=0,right=0;
- for(let index=1;index<values.length;index++){const a=values[index-1]-mean,b=values[index]-mean;numerator+=a*b;left+=a*a;right+=b*b;}
- const denominator=Math.sqrt(left*right);return denominator>0?Math.max(-0.99,Math.min(0.99,numerator/denominator)):null;
-}
-function maintenanceCalendarLagOne(observations){
- const pairs=[];for(let index=1;index<observations.length;index++)if(dayDifference(observations[index-1].date,observations[index].date)===1)pairs.push([observations[index-1].kcal,observations[index].kcal]);
- if(pairs.length<5)return null;
- const leftMean=pairs.reduce((sum,pair)=>sum+pair[0],0)/pairs.length,rightMean=pairs.reduce((sum,pair)=>sum+pair[1],0)/pairs.length;
- let numerator=0,left=0,right=0;for(const [a0,b0] of pairs){const a=a0-leftMean,b=b0-rightMean;numerator+=a*b;left+=a*a;right+=b*b;}
- const denominator=Math.sqrt(left*right);return denominator>0?Math.max(-0.99,Math.min(0.99,numerator/denominator)):null;
-}
+// Day status and Include/Exclude decision for the maintenance estimator and the Complete-day intake card.
 function maintenanceLatestEvents(events){
  const latest=new Map();
  for(const event of Array.isArray(events)?events:[]){
@@ -6502,449 +6663,303 @@ function maintenanceDayDecision(date,foodsForProfile,eventsByDate,globalIntegrit
  }
  return {status,decision,stale,staleReason};
 }
-function maintenanceSeed(profileId,startDate,endDate,observations){
- const fingerprint=loggingQualityFingerprint({profileId,startDate,endDate,observations:observations.map(item=>[item.date,item.kg])});
- return (parseInt(fingerprint.slice(0,8),16)>>>0)||0x9e3779b9;
-}
-function maintenanceRandom(seed){
- let state=seed>>>0;
- return ()=>{state^=state<<13;state^=state>>>17;state^=state<<5;return (state>>>0)/4294967296;};
-}
-function maintenanceTheilSenBootstrapInterval(observations,startDate,profileId,endDate,options={}){
- const fit=analyticsTheilSenFitAtDate(observations,startDate);
- if(!fit)return {available:false,reason:'weight_trend_unavailable'};
- const intervalDays=dayDifference(startDate,endDate),medianWeightKg=medianValue(observations.map(point=>point.kg));
- const residuals=observations.map(point=>point.kg-(fit.interceptKg+fit.slopeKgPerDay*dayDifference(startDate,point.date)));
- const residualCenter=medianValue(residuals),residualMad=medianValue(residuals.map(value=>Math.abs(value-residualCenter)));
- if(!(residualMad>1e-9))return {available:false,reason:'weight_residual_variation_unavailable'};
- const rho=maintenancePearsonLagOne(residuals);
- const rhoUpper=rho===null?null:Math.tanh(Math.atanh(Math.max(-0.95,Math.min(0.95,rho)))+1.96/Math.sqrt(Math.max(2,residuals.length-3)));
- const adaptiveBlock=Math.max(MAINTENANCE_D1_RULES.weightBootstrapBlockLength,Math.min(8,Math.ceil(2.5/(1-Math.max(0,Math.min(0.9,rhoUpper??0)))))),random=maintenanceRandom(Number.isInteger(options.seed)?options.seed:maintenanceSeed(profileId,startDate,endDate,observations)),slopes=[],count=observations.length,block=Number.isInteger(options.blockLength)?Math.max(2,Math.min(10,options.blockLength)):adaptiveBlock,requestedReplicates=Number.isInteger(options.replicates)?Math.max(99,Math.min(1999,options.replicates)):MAINTENANCE_D1_RULES.weightBootstrapReplicates;
- const centeredResiduals=residuals.map(value=>value-medianValue(residuals));
- for(let replicate=0;replicate<requestedReplicates;replicate++){
-  const sampled=[];
-  while(sampled.length<count){
-   const first=Math.floor(random()*count);
-   for(let offset=0;offset<block&&sampled.length<count;offset++)sampled.push(centeredResiduals[(first+offset)%count]);
-  }
-  const synthetic=observations.map((point,index)=>({date:point.date,kg:fit.interceptKg+fit.slopeKgPerDay*dayDifference(startDate,point.date)+sampled[index]}));
-  const replicateFit=analyticsTheilSenFitAtDate(synthetic,startDate);
-  if(replicateFit&&Number.isFinite(replicateFit.slopeKgPerDay))slopes.push(replicateFit.slopeKgPerDay);
- }
- if(slopes.length<Math.floor(requestedReplicates*0.95))return {available:false,reason:'weight_bootstrap_failed',rhoLag1:rho,rhoUpper};
- slopes.sort((a,b)=>a-b);
- const low=maintenanceQuantile(slopes,0.025),high=maintenanceQuantile(slopes,0.975),inflation=Number.isFinite(options.intervalInflationFactor)?Math.max(0.25,Math.min(5,options.intervalInflationFactor)):MAINTENANCE_D1_RULES.weightBootstrapIntervalInflation+MAINTENANCE_D1_RULES.weightBootstrapAutocorrelationInflationSlope*Math.max(0,(rho??0));
- const lowerSlope=fit.slopeKgPerDay-Math.max(0,fit.slopeKgPerDay-low)*inflation;
- const upperSlope=fit.slopeKgPerDay+Math.max(0,high-fit.slopeKgPerDay)*inflation;
- return {available:true,slopeKgPerDay:fit.slopeKgPerDay,interceptKg:fit.interceptKg,medianWeightKg,changeKg:fit.slopeKgPerDay*intervalDays,changePercent:fit.slopeKgPerDay*intervalDays/medianWeightKg*100,lowerChangePercent:lowerSlope*intervalDays/medianWeightKg*100,upperChangePercent:upperSlope*intervalDays/medianWeightKg*100,lowerSlopeKgPerDay:lowerSlope,upperSlopeKgPerDay:upperSlope,rhoLag1:rho,rhoUpper,bootstrapReplicates:slopes.length,bootstrapBlockLength:block,intervalInflation:inflation,unexpandedLowerSlopeKgPerDay:low,unexpandedUpperSlopeKgPerDay:high};
-}
-function maintenanceIntakeHacInterval(observations,calendarDays){
- const count=observations.length;if(count<2)return {available:false,reason:'not_enough_intake_days'};
- const mean=observations.reduce((sum,item)=>sum+item.kcal,0)/count,residuals=observations.map(item=>item.kcal-mean),bandwidth=MAINTENANCE_D1_RULES.intakeHacBandwidthDays;
- let meat=residuals.reduce((sum,value)=>sum+value*value,0);
- for(let left=0;left<count;left++)for(let right=left+1;right<count;right++){
-  const gap=dayDifference(observations[left].date,observations[right].date);if(gap>bandwidth)break;
-  const weight=1-gap/(bandwidth+1);meat+=2*weight*residuals[left]*residuals[right];
- }
- if(!(meat>0)||!Number.isFinite(meat))return {available:false,reason:'intake_uncertainty_unavailable'};
- const rhoLag1=maintenanceCalendarLagOne(observations),rhoUpper95=rhoLag1===null?null:Math.tanh(Math.atanh(Math.max(-0.95,Math.min(0.95,rhoLag1)))+1.96/Math.sqrt(Math.max(2,count-3))),autocorrelationInflation=rhoUpper95===null?1:1+0.5*Math.max(0,rhoUpper95-0.3);
- const sampleCorrection=count/(count-1),standardError=Math.sqrt(meat/(count*count)*sampleCorrection)*MAINTENANCE_D1_RULES.intakeHacFiniteSampleInflation*autocorrelationInflation;
- const degreesFreedom=Math.max(3,Math.floor(calendarDays/(bandwidth+1))-1),critical=maintenanceT95(degreesFreedom),halfWidth=critical*standardError;
- return {available:Number.isFinite(halfWidth),meanKcalPerDay:mean,standardErrorKcalPerDay:standardError,lowerKcalPerDay:Math.max(0,mean-halfWidth),upperKcalPerDay:mean+halfWidth,degreesFreedom,criticalValue:critical,bandwidthDays:bandwidth,finiteSampleInflation:MAINTENANCE_D1_RULES.intakeHacFiniteSampleInflation,autocorrelationInflation,rhoLag1,rhoUpper95};
-}
-function estimateStableWeightMaintenance(profileData,startDate,endDate){
- const source=profileData&&typeof profileData==='object'?profileData:{},foodsForProfile=Array.isArray(source.foods)?source.foods:[],weightsForProfile=Array.isArray(source.weightEntries)?source.weightEntries:[],events=Array.isArray(source.loggingQualityEvents)?source.loggingQualityEvents:[];
- const profileId=String(source.profileId||'unknown-profile'),calendarDays=validIsoDate(startDate)&&validIsoDate(endDate)&&startDate<=endDate?dayDifference(startDate,endDate)+1:0;
- const result={estimator:'D1-stable-weight-intake-v1',profileId,observationStart:validIsoDate(startDate)?startDate:null,observationEnd:validIsoDate(endDate)?endDate:null,calendarDays:Math.max(0,calendarDays),readinessState:'insufficient',confidenceState:'not_estimated',estimateKcalPerDay:null,estimateIntervalKcalPerDay:null,maintenanceIntake:null,weightTrend:null,diaryCoverage:null,counts:null,thresholds:{...MAINTENANCE_D1_RULES},reasonCodes:[],caveats:[
-  'The estimate is the average recorded intake on explicitly Complete, eligible diary days during a period judged practically weight-stable. It is not a direct measurement of metabolic expenditure.',
-  'Systematic dietary under-reporting or over-reporting and differences between logged and unlogged days are not corrected or identifiable from these records alone. Diary completeness does not establish intake accuracy.',
-  'Unconfirmed and Partial days are never imputed as zero. Explicitly excluded days remain excluded. Soft review flags do not automatically remove otherwise eligible days.',
-  'The ±3% weight-change equivalence margin is an engineering interpretation informed by a published long-term weight-maintenance proposal; it is not a universal clinical standard.',
-  'Synthetic linearly interpolated weight records are used only to bridge the 14-day data-gap eligibility check. They are excluded from the weight trend fit, bootstrap, measurement count and uncertainty interval; they add no independent empirical evidence.',
-  'Synthetic diary gap-bridge markers split long runs of wholly unobserved dates only for the maximum-run eligibility check. They do not mark dates Complete, add diary entries or calories, increase coverage, or enter intake averages and uncertainty calculations.'
-]};
- if(!calendarDays){result.reasonCodes.push('valid_explicit_observation_dates_required');return result;}
- if(endDate>today()){result.reasonCodes.push('observation_period_cannot_end_in_future');return result;}
- if(calendarDays<MAINTENANCE_D1_RULES.minimumCalendarDays)result.reasonCodes.push('observation_period_too_short');
- const eventsByDate=maintenanceLatestEvents(events),globalIntegrity=getLoggingGlobalIntegrityIssues(foodsForProfile),eligible=[],daily=[],completeDates=[],explicitExcludedDates=[],partialDates=[],notConfirmedDates=[],hardIssueDates=[],softFlagEligibleDates=[];
- let weekdayEligible=0,weekdayTotal=0,weekendEligible=0,weekendTotal=0,maxMissingRun=0,currentMissingRun=0;const missingRunLengths=[],diaryStatusRows=[],foodDatesWithEntries=new Set(foodsForProfile.map(entry=>entry?.date).filter(validIsoDate));
- for(let offset=0;offset<calendarDays;offset++){
-  const date=addIsoDays(startDate,offset),day=maintenanceDayDecision(date,foodsForProfile,eventsByDate,globalIntegrity),dayNumber=new Date(date+'T12:00:00').getDay(),weekend=dayNumber===0||dayNumber===6;
-  if(weekend)weekendTotal++;else weekdayTotal++;
-  if(day.status==='complete')completeDates.push(date);else if(day.status==='partial')partialDates.push(date);else notConfirmedDates.push(date);
-  if(day.decision==='exclude')explicitExcludedDates.push(date);
-  const hardFlags=getLoggingEntryIntegrityFlags(date,foodsForProfile),dayTotal=day.status==='complete'&&day.decision!=='exclude'&&!hardFlags.length?loggingQualityDayTotal(date,foodsForProfile):null;
-  const isEligible=day.status==='complete'&&day.decision!=='exclude'&&!hardFlags.length&&dayTotal!==null;
-  if(hardFlags.length)hardIssueDates.push(date);
-  diaryStatusRows.push({date,eligible:isEligible,bridgeable:day.status==='not_confirmed'&&day.decision!=='exclude'&&!hardFlags.length&&!foodDatesWithEntries.has(date)});
-  if(isEligible){
-   const rows=foodsForProfile.filter(entry=>entry?.date===date),hasSoftDuplicate=rows.length>1&&globalIntegrity.total===0&&(()=>{const signatures=new Set(rows.map(loggingQualityDuplicateSignature));return signatures.size<rows.length;})();
-   eligible.push(date);daily.push({date,kcal:dayTotal,decision:day.decision});if(hasSoftDuplicate)softFlagEligibleDates.push(date);
-   if(currentMissingRun>0)missingRunLengths.push(currentMissingRun);currentMissingRun=0;if(weekend)weekendEligible++;else weekdayEligible++;
-  }else{currentMissingRun++;maxMissingRun=Math.max(maxMissingRun,currentMissingRun);}
- }
- if(currentMissingRun>0)missingRunLengths.push(currentMissingRun);
- const diaryGapSummary=dynamicTdeeMissingRunSummary(diaryStatusRows,MAINTENANCE_D1_RULES.maximumMissingRunDays);
- const missingRunDistribution={runCount:missingRunLengths.length,oneDayRuns:missingRunLengths.filter(length=>length===1).length,twoToThreeDayRuns:missingRunLengths.filter(length=>length>=2&&length<=3).length,fourToSevenDayRuns:missingRunLengths.filter(length=>length>=4&&length<=7).length,eightToFourteenDayRuns:missingRunLengths.filter(length=>length>=8&&length<=14).length,overFourteenDayRuns:missingRunLengths.filter(length=>length>14).length,longestRunDays:maxMissingRun,longestRunDaysAfterBridging:diaryGapSummary.longestRunDaysAfterBridging,syntheticBridgeMarkers:diaryGapSummary.syntheticBridgeMarkers,syntheticBridgeDates:diaryGapSummary.syntheticBridgeDates};
- const weekdayCoverage=weekdayTotal?weekdayEligible/weekdayTotal:0,weekendCoverage=weekendTotal?weekendEligible/weekendTotal:0,coverage=eligible.length/calendarDays,weekdayWeekendDifference=Math.abs(weekdayCoverage-weekendCoverage);
- const diaryCounts={calendarDays,completeDiaryDays:completeDates.length,completeDiaryDayPercent:completeDates.length/calendarDays*100,eligibleCompleteDays:eligible.length,eligibleDayPercent:coverage*100,partialDays:partialDates.length,notConfirmedDays:notConfirmedDates.length,unconfirmedDays:partialDates.length+notConfirmedDates.length,explicitlyExcludedDays:explicitExcludedDates.length,hardIntegrityDays:hardIssueDates.length,weekdayEligibleDays:weekdayEligible,weekdayCalendarDays:weekdayTotal,weekdayCoveragePercent:weekdayCoverage*100,weekendEligibleDays:weekendEligible,weekendCalendarDays:weekendTotal,weekendCoveragePercent:weekendCoverage*100,maximumConsecutiveNonEligibleDays:maxMissingRun,maximumConsecutiveNonEligibleDaysAfterBridging:diaryGapSummary.longestRunDaysAfterBridging,syntheticDiaryGapBridgeMarkers:diaryGapSummary.syntheticBridgeMarkers,nonEligibleRunDistribution:missingRunDistribution,softDuplicateFlaggedEligibleDays:softFlagEligibleDates.length,globalIntegrityIssues:globalIntegrity};
- result.diaryCoverage={eligibleDayPercent:coverage*100,completeDiaryDayPercent:completeDates.length/calendarDays*100,weekdayCoveragePercent:weekdayCoverage*100,weekendCoveragePercent:weekendCoverage*100,weekdayWeekendDifferencePercentagePoints:weekdayWeekendDifference*100,missingRunDistribution};
- const invalidWeightDateRecords=weightsForProfile.filter(entry=>!validIsoDate(entry?.date)).length;
- const validWeightRows=weightsForProfile.filter(entry=>validIsoDate(entry?.date)&&entry.date>=startDate&&entry.date<=endDate&&entry?.kg!==null&&entry?.kg!==undefined&&entry?.kg!==''&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0);
- const invalidWeightRecords=weightsForProfile.filter(entry=>validIsoDate(entry?.date)&&entry.date>=startDate&&entry.date<=endDate&&!((entry?.kg!==null&&entry?.kg!==undefined&&entry?.kg!==''&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0))).length;
- const actualWeightRows=validWeightRows.filter(entry=>!analyticsIsSyntheticWeightEntry(entry)),syntheticWeightRows=validWeightRows.filter(analyticsIsSyntheticWeightEntry);
- const weightObservations=analyticsUniqueWeightMeasurements(actualWeightRows),gapCoverageObservations=analyticsUniqueWeightMeasurements(validWeightRows,{includeSynthetic:true}),weightSpan=weightObservations.length>=2?dayDifference(weightObservations[0].date,weightObservations[weightObservations.length-1].date):0;
- const weightGaps=gapCoverageObservations.slice(1).map((point,index)=>dayDifference(gapCoverageObservations[index].date,point.date)),maximumWeightGap=weightGaps.length?Math.max(...weightGaps):null,actualWeightGaps=weightObservations.slice(1).map((point,index)=>dayDifference(weightObservations[index].date,point.date)),maximumObservedWeightGap=actualWeightGaps.length?Math.max(...actualWeightGaps):null;
- const weightTrend=weightObservations.length>=2?maintenanceTheilSenBootstrapInterval(weightObservations,startDate,profileId,endDate):{available:false,reason:'not_enough_weight_measurements'};
- const margin=MAINTENANCE_D1_RULES.weightEquivalenceMarginPercent;
- if(weightTrend.available){
-  let stability='inconclusive';
-  if(weightTrend.lowerChangePercent>-margin&&weightTrend.upperChangePercent<margin)stability='stable';
-  else if(weightTrend.lowerChangePercent>=margin||weightTrend.upperChangePercent<=-margin)stability='not_stable';
-  result.weightTrend={slopeKgPerDay:weightTrend.slopeKgPerDay,estimatedChangeKg:weightTrend.changeKg,estimatedChangePercent:weightTrend.changePercent,lower95ChangePercent:weightTrend.lowerChangePercent,upper95ChangePercent:weightTrend.upperChangePercent,equivalenceMarginPercent:margin,stability,measurementDays:weightObservations.length,rawMeasurementRecords:actualWeightRows.length,collapsedSameDayRecords:actualWeightRows.length-weightObservations.length,observationSpanDays:weightSpan,maximumMeasurementGapDays:maximumObservedWeightGap,maximumGapAfterInterpolationDays:maximumWeightGap,syntheticBridgeEntries:syntheticWeightRows.length,lagOneResidualCorrelation:weightTrend.rhoLag1,lagOneCorrelationUpper95:weightTrend.rhoUpper,bootstrapReplicates:weightTrend.bootstrapReplicates,bootstrapBlockLengthMeasurements:weightTrend.bootstrapBlockLength,intervalInflation:weightTrend.intervalInflation};
- }else result.weightTrend={stability:'inconclusive',measurementDays:weightObservations.length,rawMeasurementRecords:actualWeightRows.length,collapsedSameDayRecords:actualWeightRows.length-weightObservations.length,observationSpanDays:weightSpan,maximumMeasurementGapDays:maximumObservedWeightGap,maximumGapAfterInterpolationDays:maximumWeightGap,syntheticBridgeEntries:syntheticWeightRows.length,uncertaintyAvailable:false,reason:weightTrend.reason};
- result.counts={...diaryCounts,weightMeasurementDays:weightObservations.length,rawWeightRecords:actualWeightRows.length,syntheticWeightBridgeEntries:syntheticWeightRows.length,invalidWeightRecords,invalidWeightDateRecords,weightObservationSpanDays:weightSpan,maximumWeightMeasurementGapDays:maximumWeightGap,maximumObservedWeightGapDays:maximumObservedWeightGap};
- result.weightGapCoverage={maximumObservedGapDays:maximumObservedWeightGap,maximumGapAfterInterpolationDays:maximumWeightGap,maximumAllowedGapDays:MAINTENANCE_D1_RULES.maximumWeightMeasurementGapDays,syntheticEntriesUsed:syntheticWeightRows.length,syntheticValuesUsedForEstimation:false};
- const required=[
-  [calendarDays>=MAINTENANCE_D1_RULES.minimumCalendarDays,'observation_period_too_short'],
-  [eligible.length>=Math.ceil(calendarDays*MAINTENANCE_D1_RULES.minimumEligibleDiaryCoverage),'insufficient_complete_diary_days'],
-  [coverage>=MAINTENANCE_D1_RULES.minimumEligibleDiaryCoverage,'insufficient_calendar_coverage'],
-  [weekdayCoverage>=MAINTENANCE_D1_RULES.minimumWeekdayCoverage,'insufficient_weekday_coverage'],
-  [weekendCoverage>=MAINTENANCE_D1_RULES.minimumWeekendCoverage,'insufficient_weekend_coverage'],
-  [weekdayWeekendDifference<=MAINTENANCE_D1_RULES.maximumWeekdayWeekendCoverageDifference,'weekday_weekend_coverage_imbalance'],
-  [diaryGapSummary.longestRunDaysAfterBridging<=MAINTENANCE_D1_RULES.maximumMissingRunDays,'missing_day_run_too_long'],
-  [weightObservations.length>=MAINTENANCE_D1_RULES.minimumWeightMeasurementDays,'insufficient_weight_measurement_days'],
-  [weightSpan>=MAINTENANCE_D1_RULES.minimumWeightObservationSpanDays,'insufficient_weight_observation_span'],
-  [weightGaps.length>0&&maximumWeightGap<=MAINTENANCE_D1_RULES.maximumWeightMeasurementGapDays,'weight_measurement_gap_too_long'],
-  [weightObservations.length>0&&dayDifference(startDate,weightObservations[0].date)<=MAINTENANCE_D1_RULES.maximumWeightMeasurementGapDays,'weight_measurements_do_not_cover_period_start'],
-  [weightObservations.length>0&&dayDifference(weightObservations[weightObservations.length-1].date,endDate)<=MAINTENANCE_D1_RULES.maximumWeightMeasurementGapDays,'weight_measurements_do_not_cover_period_end'],
-  [invalidWeightRecords===0,'invalid_weight_records_in_period'],
-  [invalidWeightDateRecords===0,'weight_records_with_unassigned_dates'],
-  [globalIntegrity.total===0,'profile_diary_integrity_issues'],
-  [weightTrend.available,'weight_trend_uncertainty_unavailable'],
-  [!weightTrend.available||weightTrend.rhoUpper===null||weightTrend.rhoUpper<0.90,'weight_trend_serial_dependence_too_high']
- ];
- for(const [passed,reason] of required)if(!passed&&!result.reasonCodes.includes(reason))result.reasonCodes.push(reason);
- if(weightTrend.available&&result.weightTrend.stability==='not_stable')result.reasonCodes.push('weight_change_outside_equivalence_margin');
- else if(weightTrend.available&&result.weightTrend.stability==='inconclusive')result.reasonCodes.push('weight_stability_equivalence_inconclusive');
- const intakeInterval=maintenanceIntakeHacInterval(daily,calendarDays);
- const intakeMeanForVariability=daily.length?daily.reduce((sum,item)=>sum+item.kcal,0)/daily.length:null;
- result.intakeVariability={dayCount:daily.length,standardDeviationKcalPerDay:daily.length>1?Math.sqrt(daily.reduce((sum,item)=>sum+Math.pow(item.kcal-intakeMeanForVariability,2),0)/(daily.length-1)):null,lagOneAutocorrelation:intakeInterval.rhoLag1??null};
- if(!intakeInterval.available&&!result.reasonCodes.includes(intakeInterval.reason))result.reasonCodes.push(intakeInterval.reason);
- const ready=result.reasonCodes.length===0&&intakeInterval.available;
- if(ready){
-  result.readinessState='ready';result.confidenceState='conditional';result.estimateKcalPerDay=intakeInterval.meanKcalPerDay;result.estimateIntervalKcalPerDay={lower95:intakeInterval.lowerKcalPerDay,upper95:intakeInterval.upperKcalPerDay};
-  result.maintenanceIntake={label:'Maintenance estimated from recorded intake',kcalPerDay:intakeInterval.meanKcalPerDay,lower95KcalPerDay:intakeInterval.lowerKcalPerDay,upper95KcalPerDay:intakeInterval.upperKcalPerDay,standardErrorKcalPerDay:intakeInterval.standardErrorKcalPerDay,uncertaintyMethod:'calendar-gap-aware amplitude-modulated HAC mean interval with Bartlett kernel, 28-calendar-day bandwidth and finite-sample inflation; estimates uncertainty for observed eligible days, not unobserved days',degreesFreedom:intakeInterval.degreesFreedom,bandwidthDays:intakeInterval.bandwidthDays,lagOneAutocorrelation:intakeInterval.rhoLag1};
- }else{
-  result.readinessState=weightTrend.available&&result.weightTrend.stability==='not_stable'?'not_stable':'insufficient';
-  result.confidenceState='not_estimated';
- }
- result.weightUncertaintyMethod='Theil–Sen period slope with deterministic circular moving-block residual bootstrap (3-measurement blocks, 399 replicates), simulation-calibrated interval expansion; only actual weigh-ins are used. Synthetic interpolations bridge the gap-coverage check only and do not enter the fit or interval.';
- result.observationDates={start:startDate,end:endDate};
- return result;
-}
-
-// Phase D2: inverse calibration of one baseline activity parameter against
-// the validated Hall forward model. This is on-demand and writes no state.
-const DYNAMIC_TDEE_D2_RULES=Object.freeze({
- minimumCalendarDays:365,
- minimumEligibleDiaryCoverage:0.85,
- minimumWeekdayCoverage:0.75,
- minimumWeekendCoverage:0.75,
- maximumWeekdayWeekendCoverageDifference:0.15,
- maximumMissingRunDays:7,
- minimumWeightMeasurementDays:30,
- minimumWeightObservationSpanDays:330,
- maximumWeightMeasurementGapDays:14,
- maximumEndpointWeightGapDays:14,
- trainingFraction:0.75,
- minimumHeldOutWeightMeasurements:6,
- palMinimum:1,
- palMaximum:4,
- robustScaleFloorKg:0.25,
- robustScaleCeilingKg:2.5,
- huberK:1.345,
- optimizerIterations:24,
- optimizerGridSteps:30,
- optimizerLocalSearchRadius:0.5,
- bootstrapReplicates:199,
- bootstrapMinimumSuccessFraction:0.95,
- bootstrapIntervalExpansionBase:2.0,
- bootstrapIntervalExpansionAutocorrelationSlope:1.5,
- minimumBootstrapReplicates:99,
- maximumBootstrapReplicates:399,
- maximumHeldOutRmseKg:2.25,
- maximumHeldOutAbsoluteBiasKg:1.25,
- maximumResidualDriftKgPerDay:0.0025,
- maximumMissingScenarioSpreadPercent:15,
- missingDayMultipliers:[0.8,1,1.2],
- reportedIntakeMultipliers:[0.8,0.9,1,1.1,1.2]
+// Maintenance estimator (docs/MAINTENANCE-ESTIMATOR-METHOD.md): the logged daily intake that would keep
+// trend weight flat. A daily state-space model around the Hall 2011 body compartments (fat, lean, glycogen,
+// extracellular fluid) with maintenance as a random walk, filtered (extended Kalman) for today's estimate
+// and smoothed (Rauch–Tung–Striebel) for the history chart. Pure functions: they run in the page-owned
+// background Worker, read no app state and write nothing.
+const MAINTENANCE_MODEL_RULES=Object.freeze({
+ version:"maintenance-logged-kcal-v1",
+ windowDays:730,
+ showHalfWidth95Kcal:350,
+ priorPal:1.6,priorLoggedFactor:0.9,priorSdKcal:500,priorSdWithoutProfileKcal:650,
+ randomWalkSdKcalPerDay:20,
+ noiseScaleGridKg:[0.3,0.5,0.8,1.3],
+ studentNu:4,
+ dayOfWeekPriorSdKg:0.3,
+ scalePriorMean:1.15,scalePriorSd:0.2,
+ multiplierPriors:{partial:[0.8,0.4],unconfirmed:[0.4,0.45],none:[1,0.25]},
+ glycogenProcessSdKg:0.01,fluidProcessSdL:0.05,
+ bodyFatObservationSdFraction:0.025,
+ predictionHorizonDays:14,predictionWindowDays:56,minimumPredictionChecks:14,misfitMeanZ2:2,inflationAllowance:0.5,maximumInflation:3
 });
-function dynamicTdeeRobustScale(observations){
- const fit=analyticsTheilSenFitAtDate(observations,observations[0]?.date);if(!fit)return DYNAMIC_TDEE_D2_RULES.robustScaleFloorKg;
- const residuals=observations.map(point=>point.kg-(fit.interceptKg+fit.slopeKgPerDay*dayDifference(observations[0].date,point.date)));
- const center=medianValue(residuals),mad=medianValue(residuals.map(value=>Math.abs(value-center)));
- return Math.max(DYNAMIC_TDEE_D2_RULES.robustScaleFloorKg,Math.min(DYNAMIC_TDEE_D2_RULES.robustScaleCeilingKg,1.4826*(mad||0)));
+function maintenanceModelHallTerms(){
+ const c=HALL2011_CONSTANTS,mj=c.mjToKcal,rhoF=c.rhoF_MJPerKg*mj,rhoL=c.rhoL_MJPerKg*mj;
+ return {rhoF,rhoL,rhoG:c.rhoG_MJPerKg*mj,gammaF:c.gammaF_KJPerKgDay*mj/1000,gammaL:c.gammaL_KJPerKgDay*mj/1000,etaF:c.etaF_KJPerKg*mj/1000,etaL:c.etaL_KJPerKg*mj/1000,beta:c.betaTEF,forbesC:c.initialFatPartitionReferenceKg*rhoL/rhoF,glycogenWater:c.glycogenWaterKgPerKg,sodium:c.sodiumConcentrationMgPerL,xiNa:c.xiNa_MgPerLDay,xiCI:c.xiCI_MgPerDay,glycogen0:c.initialGlycogenKg};
 }
-function dynamicTdeeHuberLoss(residual,scale){
- const value=Math.abs(residual)/scale,k=DYNAMIC_TDEE_D2_RULES.huberK;
- return value<=k?0.5*value*value:k*value-0.5*k*k;
+// Daily derivative of [fat kg, lean kg, glycogen kg, extracellular fluid L, maintenance kcal] for one
+// day's inputs. Maintenance is in logged calories; `scale` converts logged to true calories.
+function maintenanceModelDerivative(state,scale,intake,carbKcal,sodiumDeltaMg,setup,t){
+ const [fat,lean,glycogen,fluid,maintenance]=state,p=t.forbesC/(t.forbesC+Math.max(fat,0.5)),q=p*t.etaL/t.rhoL+(1-p)*t.etaF/t.rhoF;
+ const dG=(carbKcal-setup.kG*glycogen*Math.abs(glycogen))/t.rhoG;
+ const dE=(sodiumDeltaMg-t.xiNa*(fluid-setup.fluid0)-t.xiCI*(1-carbKcal/setup.carbBaseKcal))/t.sodium;
+ const net=(scale*(1-t.beta)*(intake-maintenance)-t.rhoG*dG)/(1+q),dF=(1-p)*net/t.rhoF,dL=p*net/t.rhoL;
+ const dBW=dF+dL+t.glycogenWater*dG+dE,dM=(t.gammaF*dF+t.gammaL*dL+setup.activityPerKg*dBW)/((1-t.beta)*Math.max(scale,0.3));
+ return [dF,dL,dG,dE,dM];
 }
-function dynamicTdeeSimulateAtPal(modelInputs,initialWeightKg,initialWeightDate,dailyIntakes,pal){
- const config={...normalizeEnergyModelInputs(modelInputs),physicalActivityLevel:pal};
- const rmr=config.measuredRestingMetabolicRateKcalPerDay??hall2011MifflinRmrKcalPerDay(initialWeightKg,config.heightCm,config.ageYears,config.modelSexParameterization);
- const baseline=rmr*pal;
- const changes=dailyIntakes.map(value=>value-baseline);
- const simulation=simulateHall2011AdultForward({modelInputs:config,initialWeightKg,initialWeightDate,dailyEnergyIntakeChangeKcal:changes,dailySodiumChangeMg:Array(dailyIntakes.length).fill(0),dailyCarbohydrateEnergyFractions:Array(dailyIntakes.length).fill(config.baselineCarbohydrateEnergyFraction),integrationStepsPerDay:1});
- return {simulation,rmr,baseline};
+function maintenanceModelStep(state,scale,intake,carbFraction,sodiumDeltaMg,setup,t){
+ const carb=Math.max(0,carbFraction*Math.max(0,intake)),f=s=>maintenanceModelDerivative(s,scale,intake,carb,sodiumDeltaMg,setup,t);
+ const add=(a,b,h)=>a.map((v,i)=>v+h*b[i]),k1=f(state),k2=f(add(state,k1,.5)),k3=f(add(state,k2,.5)),k4=f(add(state,k3,1));
+ return state.map((v,i)=>v+(k1[i]+2*k2[i]+2*k3[i]+k4[i])/6);
 }
-function dynamicTdeeFitPal(modelInputs,initialWeight,initialDate,dailyIntakes,observations,indices,scale,searchOptions={}){
- const rules=DYNAMIC_TDEE_D2_RULES,loBound=rules.palMinimum,hiBound=rules.palMaximum;
- const evaluate=pal=>{
-  if(!Number.isFinite(pal)||pal<loBound||pal>hiBound)return {loss:Infinity,pal,simulation:null};
-  try{
-   const {simulation,rmr,baseline}=dynamicTdeeSimulateAtPal(modelInputs,initialWeight,initialDate,dailyIntakes,pal);
-   let loss=0;
-   for(const index of indices){const point=observations[index],day=dayDifference(initialDate,point.date),predicted=simulation.trajectory[day]?.bodyWeightKg;if(!Number.isFinite(predicted))return {loss:Infinity,pal,simulation:null};loss+=dynamicTdeeHuberLoss(point.kg-predicted,scale)}
-   return {loss,pal,simulation,rmr,baseline};
-  }catch{return {loss:Infinity,pal,simulation:null};}
- };
- let left,right,gridBest=null;
- if(Number.isFinite(searchOptions.center)){
-  const radius=Number.isFinite(searchOptions.radius)?searchOptions.radius:rules.optimizerLocalSearchRadius;
-  left=Math.max(loBound,searchOptions.center-radius);right=Math.min(hiBound,searchOptions.center+radius);
- }else{
-  const steps=rules.optimizerGridSteps;
-  for(let step=0;step<=steps;step++){const candidate=evaluate(loBound+(hiBound-loBound)*step/steps);if(!gridBest||candidate.loss<gridBest.loss)gridBest=candidate}
-  const stepSize=(hiBound-loBound)/steps;left=Math.max(loBound,gridBest.pal-stepSize);right=Math.min(hiBound,gridBest.pal+stepSize);
- }
- const ratio=(Math.sqrt(5)-1)/2,iterations=Number.isInteger(searchOptions.iterations)?Math.max(8,Math.min(rules.optimizerIterations,searchOptions.iterations)):rules.optimizerIterations;let x1=right-ratio*(right-left),x2=left+ratio*(right-left),f1=evaluate(x1),f2=evaluate(x2);
- for(let iteration=0;iteration<iterations;iteration++){
-  if(f1.loss<=f2.loss){right=x2;x2=x1;f2=f1;x1=right-ratio*(right-left);f1=evaluate(x1)}
-  else{left=x1;x1=x2;f1=f2;x2=left+ratio*(right-left);f2=evaluate(x2)}
- }
- const candidates=[gridBest,evaluate(left),evaluate(right),f1,f2,evaluate((left+right)/2)].filter(item=>item&&Number.isFinite(item.loss)).sort((a,b)=>a.loss-b.loss);
- return candidates[0]||{loss:Infinity,pal:null,simulation:null};
+// Intake on a day as a function of the state (missing parts are scaled by a person-level multiplier).
+function maintenanceModelIntake(day,x,layout){
+ if(day.kind==="complete")return {mean:day.logged,multiplierIndex:-1,slope:0,variance:Math.pow(0.12*day.logged+60,2)};
+ const logError=Math.pow(0.12*day.logged+60,2);
+ if(day.kind==="partial"||day.kind==="unconfirmed"){const index=layout.multipliers[day.kind],a=x[index];return {mean:day.logged+a*day.gap,multiplierIndex:index,slope:day.gap,variance:logError+Math.pow((day.kind==="partial"?0.4:0.5)*day.gap,2)}}
+ const index=layout.multipliers.none,a=x[index];return {mean:a*day.typical,multiplierIndex:index,slope:day.typical,variance:Math.pow((day.kind==="unused"?0.4:0.3)*day.typical,2)};
 }
-function dynamicTdeeStandardNormal(random){
- const u=Math.max(1e-12,random()),v=random();return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v);
+function maintenanceModelCholeskySolve(a,b,n){
+ // Solves A X = B for symmetric positive-definite A (n×n) and B (n×n). A small jitter keeps it stable.
+ const l=new Float64Array(n*n);
+ for(let i=0;i<n;i++)for(let j=0;j<=i;j++){let s=a[i*n+j]+(i===j?1e-9*(1+Math.abs(a[i*n+i])):0);for(let k=0;k<j;k++)s-=l[i*n+k]*l[j*n+k];if(i===j){l[i*n+i]=Math.sqrt(Math.max(s,1e-14))}else l[i*n+j]=s/l[j*n+j]}
+ const x=new Float64Array(n*n);
+ for(let c=0;c<n;c++){const y=new Float64Array(n);for(let i=0;i<n;i++){let s=b[i*n+c];for(let k=0;k<i;k++)s-=l[i*n+k]*y[k];y[i]=s/l[i*n+i]}for(let i=n-1;i>=0;i--){let s=y[i];for(let k=i+1;k<n;k++)s-=l[k*n+i]*x[k*n+c];x[i*n+c]=s/l[i*n+i]}}
+ return x;
 }
-function dynamicTdeeFitPalLinearized(baseFit,observations,indices,scale,sensitivityByDay){
- const rules=DYNAMIC_TDEE_D2_RULES;if(!baseFit?.simulation?.trajectory||!Number.isFinite(baseFit.pal)||!Number.isFinite(scale)||scale<=0)return {pal:null,loss:Infinity};
- const prepared=[];for(const index of (Array.isArray(indices)?indices:[])){const point=observations[index];if(!point)continue;const day=dayDifference(baseFit.initialDate,point.date),baselineWeight=baseFit.simulation.trajectory[day]?.bodyWeightKg,sensitivity=sensitivityByDay[day];if(Number.isFinite(baselineWeight)&&Number.isFinite(sensitivity))prepared.push({observed:point.kg,baselineWeight,sensitivity});}
- if(prepared.length<3)return {pal:null,loss:Infinity};
- let delta=0;const lower=rules.palMinimum-baseFit.pal,upper=rules.palMaximum-baseFit.pal;
- for(let iteration=0;iteration<8;iteration++){
-  let numerator=0,denominator=0;
-  for(const row of prepared){
-   const rawResidual=row.observed-(row.baselineWeight+row.sensitivity*delta),absolute=Math.abs(rawResidual),weight=absolute<=rules.huberK*scale?1:(rules.huberK*scale)/absolute;
-   numerator+=weight*row.sensitivity*(row.observed-row.baselineWeight);denominator+=weight*row.sensitivity*row.sensitivity;
+function maintenanceModelLayout(days){
+ const kinds=new Set(days.map(day=>day.kind)),multipliers={};let n=6;
+ if(kinds.has("partial"))multipliers.partial=n++;
+ if(kinds.has("unconfirmed"))multipliers.unconfirmed=n++;
+ if(kinds.has("none")||kinds.has("unused"))multipliers.none=n++;
+ const dow=n;n+=6;return {n,multipliers,dow};
+}
+// Transition for one day: mean, the Jacobian's physiological rows (other states are constant) and the
+// process noise of the physiological block.
+function maintenanceModelTransition(x,day,setup,layout,t,rules,randomWalkSd){
+ const intake=maintenanceModelIntake(day,x,layout),scale=x[5];
+ const base=maintenanceModelStep([x[0],x[1],x[2],x[3],x[4]],scale,intake.mean,day.carbFraction,day.sodiumDeltaMg,setup,t);
+ const next=Float64Array.from(x);for(let i=0;i<5;i++)next[i]=base[i];
+ const cols=[0,1,2,3,4,5];if(intake.multiplierIndex>=0)cols.push(intake.multiplierIndex);
+ const m=cols.length,rows=new Float64Array(5*m);
+ cols.forEach((j,c)=>{
+  const h=j===4?0.5:1e-4,xs=Float64Array.from(x);xs[j]+=h;
+  const ii=j===intake.multiplierIndex?intake.mean+h*intake.slope:intake.mean;
+  const out=maintenanceModelStep([xs[0],xs[1],xs[2],xs[3],xs[4]],xs[5],ii,day.carbFraction,day.sodiumDeltaMg,setup,t);
+  for(let i=0;i<5;i++)rows[i*m+c]=(out[i]-base[i])/h;
+ });
+ const dI=maintenanceModelStep([x[0],x[1],x[2],x[3],x[4]],scale,intake.mean+1,day.carbFraction,day.sodiumDeltaMg,setup,t).map((v,i)=>v-base[i]);
+ const q=new Float64Array(25);for(let i=0;i<5;i++)for(let j=0;j<5;j++)q[i*5+j]=dI[i]*dI[j]*intake.variance;
+ q[12]+=rules.glycogenProcessSdKg**2;q[18]+=rules.fluidProcessSdL**2;q[24]+=randomWalkSd**2;
+ return {next,cols,rows,q};
+}
+// P ← J P Jᵀ + Q, using the sparse Jacobian (identity outside the first five rows).
+function maintenanceModelPropagateCovariance(p,tr,n){
+ const {cols,rows,q}=tr,m=cols.length,a=Float64Array.from(p);
+ for(let i=0;i<5;i++)for(let j=0;j<n;j++){let s=0;for(let c=0;c<m;c++)s+=rows[i*m+c]*p[cols[c]*n+j];a[i*n+j]=s}
+ const out=Float64Array.from(a),tmp=new Float64Array(5);
+ for(let r=0;r<n;r++){for(let j=0;j<5;j++){let s=0;for(let c=0;c<m;c++)s+=a[r*n+cols[c]]*rows[j*m+c];tmp[j]=s}for(let j=0;j<5;j++)out[r*n+j]=tmp[j]}
+ for(let i=0;i<5;i++)for(let j=0;j<5;j++)out[i*n+j]+=q[i*5+j];
+ for(let i=0;i<n;i++)for(let j=0;j<i;j++){const v=(out[i*n+j]+out[j*n+i])/2;out[i*n+j]=out[j*n+i]=v}
+ return out;
+}
+// J P for the smoother.
+function maintenanceModelJacobianTimes(tr,p,n){const {cols,rows}=tr,m=cols.length,a=Float64Array.from(p);for(let i=0;i<5;i++)for(let j=0;j<n;j++){let s=0;for(let c=0;c<m;c++)s+=rows[i*m+c]*p[cols[c]*n+j];a[i*n+j]=s}return a}
+function maintenanceModelWeightRow(layout,dow){const h=new Float64Array(layout.n);h[0]=1;h[1]=1;h[2]=HALL2011_CONSTANTS.glycogenWaterKgPerKg;h[3]=1;if(dow!==null&&dow!==undefined){if(dow<6)h[layout.dow+dow]=1;else for(let k=0;k<6;k++)h[layout.dow+k]=-1}return h}
+function maintenanceModelScalarUpdate(x,p,h,y,variance,n,nu){
+ const ph=new Float64Array(n);for(let i=0;i<n;i++){let s=0;for(let j=0;j<n;j++)s+=p[i*n+j]*h[j];ph[i]=s}
+ let hph=0,pred=0;for(let i=0;i<n;i++){hph+=h[i]*ph[i];pred+=h[i]*x[i]}
+ const r=y-pred,s0=hph+variance;let reff=variance,logLik;
+ if(nu){const w=Math.min(1,(nu+1)/(nu+r*r/s0));reff=variance/w;logLik=maintenanceModelStudentLogPdf(r,Math.sqrt(s0),nu)}else logLik=-0.5*Math.log(2*Math.PI*s0)-r*r/(2*s0);
+ const s=hph+reff;
+ for(let i=0;i<n;i++)x[i]+=ph[i]*r/s;
+ for(let i=0;i<n;i++)for(let j=0;j<n;j++)p[i*n+j]-=ph[i]*ph[j]/s;
+ return {logLik,residual:r,innovationSd:Math.sqrt(s0)};
+}
+function maintenanceModelLogGamma(z){const g=[676.5203681218851,-1259.1392167224028,771.32342877765313,-176.61502916214059,12.507343278686905,-0.13857109526572012,9.9843695780195716e-6,1.5056327351493116e-7];if(z<0.5)return Math.log(Math.PI/Math.sin(Math.PI*z))-maintenanceModelLogGamma(1-z);z-=1;let a=0.99999999999980993;const t=z+7.5;for(let i=0;i<8;i++)a+=g[i]/(z+i+1);return 0.5*Math.log(2*Math.PI)+(z+0.5)*Math.log(t)-t+Math.log(a)}
+function maintenanceModelStudentLogPdf(r,scale,nu){return maintenanceModelLogGamma((nu+1)/2)-maintenanceModelLogGamma(nu/2)-0.5*Math.log(nu*Math.PI)-Math.log(scale)-(nu+1)/2*Math.log(1+r*r/(nu*scale*scale))}
+function maintenanceModelInitialState(setup,layout,rules){
+ const n=layout.n,x=new Float64Array(n),p=new Float64Array(n*n),gw=HALL2011_CONSTANTS.glycogenWaterKgPerKg;
+ // Body weight B, fat fraction f, glycogen G and fluid E are independent; fat = fB, lean = B − fB − gw·G − E.
+ const B=setup.initialWeightKg,f=setup.fatFraction,G=setup.glycogen0,E=setup.fluid0;
+ x[0]=f*B;x[1]=B-f*B-gw*G-E;x[2]=G;x[3]=E;x[4]=setup.priorMeanKcal;x[5]=rules.scalePriorMean;
+ const sd={B:2,f:setup.fatFractionSd,G:0.1,E:setup.fluidSd};
+ const J=[[f,B,0,0],[1-f,-B,-gw,-1],[0,0,1,0],[0,0,0,1]],v=[sd.B**2,sd.f**2,sd.G**2,sd.E**2];
+ for(let i=0;i<4;i++)for(let j=0;j<4;j++){let s=0;for(let k=0;k<4;k++)s+=J[i][k]*J[j][k]*v[k];p[i*n+j]=s}
+ p[4*n+4]=setup.priorSdKcal**2;p[5*n+5]=rules.scalePriorSd**2;
+ for(const [kind,index] of Object.entries(layout.multipliers)){const prior=rules.multiplierPriors[kind];x[index]=prior[0];p[index*n+index]=prior[1]**2}
+ const tau2=rules.dayOfWeekPriorSdKg**2;for(let i=0;i<6;i++)for(let j=0;j<6;j++)p[(layout.dow+i)*n+layout.dow+j]=tau2*((i===j?1:0)-1/7);
+ return {x,p};
+}
+// One extended Kalman filter pass for one weight-noise scale. Stores the filtered and predicted moments
+// and transitions (for the smoother and the prediction check) and the running log-likelihood.
+function maintenanceModelFilter(days,setup,noiseScaleKg,rules){
+ const t=maintenanceModelHallTerms(),layout=maintenanceModelLayout(days),n=layout.n,count=days.length,gw=HALL2011_CONSTANTS.glycogenWaterKgPerKg;
+ let {x,p}=maintenanceModelInitialState(setup,layout,rules),logLik=0;
+ const out={layout,noiseScaleKg,cumulativeLogLik:new Float64Array(count),xp:[],pp:[],xf:[],pf:[],tr:[]};
+ for(let d=0;d<count;d++){
+  if(d>0){const tr=maintenanceModelTransition(x,days[d-1],setup,layout,t,rules,rules.randomWalkSdKcalPerDay);p=maintenanceModelPropagateCovariance(p,tr,n);x=tr.next;out.tr[d-1]=tr}
+  out.xp[d]=Float64Array.from(x);out.pp[d]=Float64Array.from(p);
+  const day=days[d];
+  if(Number.isFinite(day.bodyFatFraction)){
+   const bf=day.bodyFatFraction,h=new Float64Array(n);h[0]=1-bf;h[1]=-bf;h[2]=-gw*bf;h[3]=-bf;
+   maintenanceModelScalarUpdate(x,p,h,0,Math.pow(rules.bodyFatObservationSdFraction*(x[0]+x[1]+gw*x[2]+x[3]),2),n,0);
   }
-  if(!(denominator>0))return {pal:null,loss:Infinity};
-  const next=Math.max(lower,Math.min(upper,numerator/denominator));
-  if(Math.abs(next-delta)<1e-9){delta=next;break}
-  delta=next;
+  if(Number.isFinite(day.weightKg))logLik+=maintenanceModelScalarUpdate(x,p,maintenanceModelWeightRow(layout,day.dow),day.weightKg,noiseScaleKg*noiseScaleKg,n,rules.studentNu).logLik;
+  if(!x.every(Number.isFinite))throw new Error("The maintenance model became numerically unstable.");
+  out.xf[d]=Float64Array.from(x);out.pf[d]=Float64Array.from(p);out.cumulativeLogLik[d]=logLik;
  }
- let loss=0;for(const row of prepared)loss+=dynamicTdeeHuberLoss(row.observed-(row.baselineWeight+row.sensitivity*delta),scale);
- return {pal:baseFit.pal+delta,loss,delta,method:'local first-order PAL sensitivity with Huber IRLS'};
+ return out;
 }
-function dynamicTdeeBootstrapIntervals(modelInputs,initialWeight,initialDate,dailyIntakes,observations,fit,scale,seed,replicates,precomputedSensitivityByDay=null){
- const rules=DYNAMIC_TDEE_D2_RULES,random=maintenanceRandom(seed),residuals=observations.slice(1).map(point=>point.kg-fit.simulation.trajectory[dayDifference(initialDate,point.date)].bodyWeightKg),center=medianValue(residuals),rhoRaw=maintenancePearsonLagOne(residuals),rho=Math.max(-0.25,Math.min(0.9,Number.isFinite(rhoRaw)?rhoRaw:0));
- if(residuals.length<8||!(residuals.some(value=>Math.abs(value-center)>1e-8)))return {available:false,reason:'weight_residual_variation_unavailable',successful:0,requested:replicates};
- // Differentiate the published Hall forward model numerically once at the full-data fit.
- // Bootstrap refits then use a local first-order PAL approximation, which is checked
- // against exact nonlinear refits in the deterministic regression suite.
- const epsilon=0.01;let sensitivityByDay=Array.isArray(precomputedSensitivityByDay)?precomputedSensitivityByDay:null;
- if(!sensitivityByDay){
-  const lowerPal=Math.max(rules.palMinimum,fit.pal-epsilon),upperPal=Math.min(rules.palMaximum,fit.pal+epsilon);
-  if(!(upperPal>lowerPal))return {available:false,reason:'pal_sensitivity_unavailable',successful:0,requested:replicates};
-  let lowerSimulation,upperSimulation;try{lowerSimulation=dynamicTdeeSimulateAtPal(modelInputs,initialWeight,initialDate,dailyIntakes,lowerPal).simulation;upperSimulation=dynamicTdeeSimulateAtPal(modelInputs,initialWeight,initialDate,dailyIntakes,upperPal).simulation}catch{return {available:false,reason:'pal_sensitivity_unavailable',successful:0,requested:replicates}}
-  sensitivityByDay=fit.simulation.trajectory.map((point,index)=>((upperSimulation.trajectory[index]?.bodyWeightKg-lowerSimulation.trajectory[index]?.bodyWeightKg)/(upperPal-lowerPal)));
+// Rauch–Tung–Striebel smoother from day `end` back to day `from`; returns smoothed means and covariances.
+function maintenanceModelSmooth(run,end,from=0){
+ const n=run.layout.n,xs=[],ps=[];xs[end]=run.xf[end];ps[end]=run.pf[end];
+ for(let d=end-1;d>=from;d--){
+  const b=maintenanceModelJacobianTimes(run.tr[d],run.pf[d],n),ct=maintenanceModelCholeskySolve(run.pp[d+1],b,n);
+  const dx=new Float64Array(n);for(let i=0;i<n;i++)dx[i]=xs[d+1][i]-run.xp[d+1][i];
+  const x=Float64Array.from(run.xf[d]);for(let i=0;i<n;i++){let s=0;for(let k=0;k<n;k++)s+=ct[k*n+i]*dx[k];x[i]+=s}
+  const dp=new Float64Array(n*n);for(let i=0;i<n*n;i++)dp[i]=ps[d+1][i]-run.pp[d+1][i];
+  const cdp=new Float64Array(n*n);for(let i=0;i<n;i++)for(let k=0;k<n;k++){const c=ct[k*n+i];if(c===0)continue;for(let j=0;j<n;j++)cdp[i*n+j]+=c*dp[k*n+j]}
+  const p=Float64Array.from(run.pf[d]);for(let i=0;i<n;i++)for(let j=0;j<n;j++){let s=0;for(let k=0;k<n;k++)s+=cdp[i*n+k]*ct[k*n+j];p[i*n+j]+=s}
+  xs[d]=x;ps[d]=p;
  }
- if(sensitivityByDay.length!==fit.simulation.trajectory.length||sensitivityByDay.some(value=>!Number.isFinite(value)))return {available:false,reason:'pal_sensitivity_unavailable',successful:0,requested:replicates};
- // Parametric AR(1) residual bootstrap preserves the observed short-lag dependence.
- // It is conditional on the fitted Hall trajectory, local PAL sensitivity, robust residual scale and AR(1) working model.
- const gaps=observations.slice(1).map((point,index)=>dayDifference(observations[index].date,point.date)),dayOffsets=observations.map(point=>dayDifference(initialDate,point.date)),typicalGapDays=medianValue(gaps)||7,innovationScale=scale*Math.sqrt(Math.max(0.05,1-rho*rho)),estimates=[];
- const predictedWeights=dayOffsets.map(day=>fit.simulation.trajectory[day]?.bodyWeightKg);
- for(let replicate=0;replicate<replicates;replicate++){
-  const synthetic=[observations[0]];let error=dynamicTdeeStandardNormal(random)*scale;
-  for(let index=1;index<observations.length;index++){
-   const gapDays=gaps[index-1],transition=rho>=0?Math.pow(rho,gapDays/typicalGapDays):(gapDays===typicalGapDays?rho:0),gapInnovationScale=scale*Math.sqrt(Math.max(0.05,1-transition*transition));
-   error=transition*error+dynamicTdeeStandardNormal(random)*gapInnovationScale;
-   synthetic.push({date:observations[index].date,kg:predictedWeights[index]+error});
+ return {xs,ps};
+}
+function maintenanceModelTrendWeight(x,p,n){const gw=HALL2011_CONSTANTS.glycogenWaterKgPerKg,h=[1,1,gw,1];let mean=0,variance=0;for(let i=0;i<4;i++){mean+=h[i]*x[i];for(let j=0;j<4;j++)variance+=h[i]*h[j]*p[i*n+j]}return {mean,variance}}
+// 14-day check: from each day's filtered state, predict trend weight 14 days ahead with the intake that
+// was later logged and no weigh-ins, then compare with the smoothed trend weight on that date.
+function maintenanceModelPredictionCheck(run,smooth,days,setup,end,rules){
+ const n=run.layout.n,t=maintenanceModelHallTerms(),H=rules.predictionHorizonDays,first=Math.max(H,end-rules.predictionWindowDays+1),rows=[];
+ for(let target=first;target<=end;target++){
+  const origin=target-H;let x=Float64Array.from(run.xf[origin]),p=run.pf[origin];
+  for(let d=origin;d<target;d++){x=maintenanceModelTransition(x,days[d],setup,run.layout,t,rules,0).next;p=maintenanceModelPropagateCovariance(p,run.tr[d],n)}
+  const predicted=maintenanceModelTrendWeight(x,p,n),actual=maintenanceModelTrendWeight(smooth.xs[target],smooth.ps[target],n),error=actual.mean-predicted.mean;
+  rows.push({date:days[target].date,errorKg:error,z:error/Math.sqrt(Math.max(1e-4,predicted.variance-actual.variance))});
+ }
+ const count=rows.length,meanZ2=count?rows.reduce((s,r)=>s+r.z*r.z,0)/count:null,rmsErrorKg=count?Math.sqrt(rows.reduce((s,r)=>s+r.errorKg*r.errorKg,0)/count):null;
+ const enough=count>=rules.minimumPredictionChecks,inflation=enough?Math.min(rules.maximumInflation,Math.sqrt(Math.max(1,meanZ2-rules.inflationAllowance))):1;
+ return {count,meanZ2,rmsErrorKg,inflation,misfit:enough&&meanZ2>rules.misfitMeanZ2,enough};
+}
+function maintenanceModelNormalCdf(z){const t=1/(1+0.2316419*Math.abs(z)),d=0.3989422804014327*Math.exp(-z*z/2),p=d*t*(0.319381530+t*(-0.356563782+t*(1.781477937+t*(-1.821255978+t*1.330274429))));return z>0?1-p:p}
+function maintenanceModelMixtureQuantile(components,prob){
+ let lo=Infinity,hi=-Infinity;for(const c of components){const sd=Math.sqrt(c.variance);lo=Math.min(lo,c.mean-8*sd);hi=Math.max(hi,c.mean+8*sd)}
+ const cdf=v=>components.reduce((s,c)=>s+c.weight*maintenanceModelNormalCdf((v-c.mean)/Math.sqrt(c.variance)),0);
+ for(let i=0;i<60;i++){const mid=(lo+hi)/2;if(cdf(mid)<prob)lo=mid;else hi=mid}
+ return (lo+hi)/2;
+}
+// Summary at day `end` from runs already filtered past it: model weights from the likelihood up to `end`,
+// mixture interval, prediction check and (optionally) the smoothed history from `historyFrom`.
+function maintenanceModelSummarize(runs,days,setup,end,rules,historyFrom=null){
+ const logs=runs.map(run=>Math.log(run.prior)+run.cumulativeLogLik[end]),maxLog=Math.max(...logs),raw=logs.map(v=>Math.exp(v-maxLog)),total=raw.reduce((a,b)=>a+b,0),weights=raw.map(w=>w/total);
+ const n=runs[0].layout.n,best=weights.indexOf(Math.max(...weights));
+ const used=runs.map((run,i)=>({run,weight:weights[i],index:i})).filter(item=>item.weight>=0.01),usedTotal=used.reduce((s,i)=>s+i.weight,0);used.forEach(i=>i.weight/=usedTotal);
+ const checkFrom=Math.max(0,end-rules.predictionWindowDays-1),smoothFrom=historyFrom===null?checkFrom:Math.min(checkFrom,Math.max(0,historyFrom));
+ const bestSmooth=maintenanceModelSmooth(runs[best],end,smoothFrom),check=maintenanceModelPredictionCheck(runs[best],bestSmooth,days,setup,end,rules),k=check.inflation;
+ const components=used.map(item=>({weight:item.weight,mean:item.run.xf[end][4],variance:item.run.pf[end][4*n+4]}));
+ const median=maintenanceModelMixtureQuantile(components,0.5),widen=prob=>median+k*(maintenanceModelMixtureQuantile(components,prob)-median);
+ const summary={endIndex:end,date:days[end].date,kcalPerDay:median,lower90:widen(0.05),upper90:widen(0.95),lower95:widen(0.025),upper95:widen(0.975),predictionCheck:check,
+  noiseSdKg:used.reduce((s,item)=>s+item.weight*item.run.noiseScaleKg,0)*Math.sqrt(rules.studentNu/(rules.studentNu-2)),
+  trendWeightKg:maintenanceModelTrendWeight(runs[best].xf[end],runs[best].pf[end],n).mean};
+ summary.halfWidth95=(summary.upper95-summary.lower95)/2;
+ if(historyFrom!==null){
+  const smooths=used.map(item=>item.run===runs[best]?bestSmooth:maintenanceModelSmooth(item.run,end,smoothFrom)),history=[];
+  for(let d=Math.max(0,historyFrom);d<=end;d++){let mean=0,second=0;used.forEach((item,i)=>{const m=smooths[i].xs[d][4],v=smooths[i].ps[d][4*n+4];mean+=item.weight*m;second+=item.weight*(v+m*m)});const sd=Math.sqrt(Math.max(0,second-mean*mean))*k;history.push({date:days[d].date,kcal:mean,lower95:mean-1.959964*sd,upper95:mean+1.959964*sd})}
+  summary.history=history;
+ }
+ return summary;
+}
+// Runs the model grid over all days. Summaries for each requested checkpoint use only data up to it,
+// because the filter is causal and the day inputs are built from past data only.
+function maintenanceModelEstimate(days,setup,options={}){
+ const rules={...MAINTENANCE_MODEL_RULES,...(options.rules||{})},end=days.length-1;
+ const runs=rules.noiseScaleGridKg.map(noise=>{const run=maintenanceModelFilter(days,setup,noise,rules);run.prior=1/rules.noiseScaleGridKg.length;return run});
+ const checkpoints=Array.isArray(options.checkpoints)?options.checkpoints:[end];
+ return checkpoints.map(index=>maintenanceModelSummarize(runs,days,setup,index,rules,index===end&&options.historyFrom!==undefined?options.historyFrom:null));
+}
+// A day's sodium (mg) and carbohydrate share, only when the entries that carry them cover most of the
+// day's calories; otherwise the model uses the person's recent typical values.
+function maintenanceModelDayNutrients(rows,logged){
+ if(!(logged>0))return {carbFraction:null,sodiumMg:null};
+ let macroKcal=0,carbKcal=0,sodiumKcal=0,sodiumMg=0;
+ for(const entry of rows){
+  const kcal=Math.max(0,Number(entry?.calories)||0),carbs=Math.max(0,Number(entry?.carbs)||0),fat=Math.max(0,Number(entry?.fat)||0),protein=Math.max(0,Number(entry?.protein)||0),sodium=Math.max(0,Number(entry?.sodium)||0);
+  if(carbs+fat+protein>0){macroKcal+=kcal;carbKcal+=4*carbs}
+  if(sodium>0){sodiumKcal+=kcal;sodiumMg+=sodium}
+ }
+ return {carbFraction:macroKcal>=0.8*logged&&macroKcal>0?Math.min(1,carbKcal/macroKcal):null,sodiumMg:sodiumKcal>=0.8*logged?sodiumMg*logged/sodiumKcal:null};
+}
+// Builds the model's daily inputs from one profile's records, from its first weigh-in in the window to
+// `endDate`. Every "typical" value uses earlier days only, so an estimate for a past date is the same as
+// the estimate the app would have shown on that date.
+function maintenanceModelPrepare(profileData,endDate,rules=MAINTENANCE_MODEL_RULES){
+ const source=profileData&&typeof profileData==="object"?profileData:{},foodsForProfile=Array.isArray(source.foods)?source.foods:[],weights=Array.isArray(source.weightEntries)?source.weightEntries:[],events=Array.isArray(source.loggingQualityEvents)?source.loggingQualityEvents:[],config=normalizeEnergyModelInputs(source.energyModelInputs);
+ const missing=[];if(config.ageYears===null)missing.push("age");if(config.heightCm===null)missing.push("height");if(!config.modelSexParameterization)missing.push("sex");
+ const result={status:"insufficient",reason:"",days:[],setup:null,counts:{days:0,weighIns:0,complete:0,partial:0,unconfirmed:0,none:0,unused:0,excluded:0,integrity:0},profileInputsMissing:missing,start:null};
+ if(!validIsoDate(endDate)){result.reason="invalid_date";return result}
+ const windowStart=addIsoDays(endDate,-(rules.windowDays-1)),observations=analyticsUniqueWeightMeasurements(weights).filter(o=>o.date>=windowStart&&o.date<=endDate);
+ result.counts.weighIns=observations.length;
+ if(observations.length<2){result.reason="weigh_ins";return result}
+ const start=observations[0].date,count=dayDifference(start,endDate)+1,weightByDate=new Map(observations.map(o=>[o.date,o.kg])),rowsByDate=new Map();
+ for(const entry of foodsForProfile){if(!validIsoDate(entry?.date)||entry.date<start||entry.date>endDate)continue;if(!rowsByDate.has(entry.date))rowsByDate.set(entry.date,[]);rowsByDate.get(entry.date).push(entry)}
+ const eventsByDate=maintenanceLatestEvents(events),globalIntegrity=getLoggingGlobalIntegrityIssues(foodsForProfile),raw=[],counts=result.counts;counts.days=count;
+ for(let i=0;i<count;i++){
+  const date=addIsoDays(start,i),rows=rowsByDate.get(date)||[],decision=maintenanceDayDecision(date,rows,eventsByDate,globalIntegrity);
+  let kind,logged=0,nutrients={carbFraction:null,sodiumMg:null};
+  if(decision.decision==="exclude"){kind="unused";counts.excluded++}
+  else if(rows.length&&getLoggingEntryIntegrityFlags(date,rows).length){kind="unused";counts.integrity++}
+  else{
+   logged=rows.reduce((sum,entry)=>sum+Math.max(0,Number(entry.calories)||0),0);nutrients=maintenanceModelDayNutrients(rows,logged);
+   kind=decision.status==="complete"?"complete":!rows.length?"none":decision.status==="partial"?"partial":"unconfirmed";
   }
-  if(synthetic.some(point=>!Number.isFinite(point.kg)||point.kg<=0))continue;
-  const indices=synthetic.map((_,index)=>index),linearizedBase={...fit,initialDate},replicateFit=dynamicTdeeFitPalLinearized(linearizedBase,synthetic,indices,scale,sensitivityByDay);
-  if(Number.isFinite(replicateFit.pal)&&replicateFit.pal>rules.palMinimum&&replicateFit.pal<rules.palMaximum)estimates.push(replicateFit.pal);
+  counts[kind]++;
+  raw.push({date,dow:new Date(date+"T12:00:00").getDay(),kind,logged,carbFraction:nutrients.carbFraction,sodiumMg:nutrients.sodiumMg,weightKg:weightByDate.has(date)?weightByDate.get(date):null});
  }
- if(estimates.length<Math.floor(replicates*rules.bootstrapMinimumSuccessFraction))return {available:false,reason:'weight_parameter_bootstrap_failed',successful:estimates.length,requested:replicates};
- estimates.sort((a,b)=>a-b);
- const bootstrapMedian=medianValue(estimates),expand=rules.bootstrapIntervalExpansionBase+rules.bootstrapIntervalExpansionAutocorrelationSlope*Math.max(0,rho),interval=(lowerProbability,upperProbability)=>{const lower=maintenanceQuantile(estimates,lowerProbability),upper=maintenanceQuantile(estimates,upperProbability);return {lower:Math.max(rules.palMinimum,fit.pal-expand*(bootstrapMedian-lower)),upper:Math.min(rules.palMaximum,fit.pal+expand*(upper-bootstrapMedian))}};
- const i90=interval(0.05,0.95),i95=interval(0.025,0.975);
- return {available:true,successful:estimates.length,requested:replicates,dependenceModel:'Calendar-gap-scaled AR(1) parametric residual bootstrap with local first-order Hall-PAL sensitivity refits',estimatedLagOneCorrelation:rho,typicalMeasurementGapDays:typicalGapDays,innovationScaleKg:innovationScale,intervalExpansionFactor:expand,bootstrapMedian,unexpandedLower90:maintenanceQuantile(estimates,0.05),unexpandedUpper90:maintenanceQuantile(estimates,0.95),unexpandedLower95:maintenanceQuantile(estimates,0.025),unexpandedUpper95:maintenanceQuantile(estimates,0.975),lower90:i90.lower,upper90:i90.upper,lower95:i95.lower,upper95:i95.upper,localSensitivityEpsilon:epsilon,refitMethod:'local first-order PAL sensitivity with Huber IRLS'};
-}
-function dynamicTdeeTrendDiagnostics(points){
- const rows=Array.isArray(points)?points.filter(point=>validIsoDate(point?.date)&&Number.isFinite(point?.kg)):[];if(rows.length<8)return {slopeKgPerDay:null,standardErrorKgPerDay:null,tStatistic:null,observations:rows.length};
- const x=rows.map(point=>dayDifference(rows[0].date,point.date)),y=rows.map(point=>point.kg),xm=x.reduce((sum,value)=>sum+value,0)/x.length,ym=y.reduce((sum,value)=>sum+value,0)/y.length,z=x.map(value=>value-xm),sxx=z.reduce((sum,value)=>sum+value*value,0);if(!sxx)return {slopeKgPerDay:null,standardErrorKgPerDay:null,tStatistic:null,observations:rows.length};
- const slope=z.reduce((sum,value,index)=>sum+value*(y[index]-ym),0)/sxx,intercept=ym-slope*xm,residual=y.map((value,index)=>value-(intercept+slope*x[index])),n=rows.length,lagLimit=Math.min(5,Math.max(1,Math.floor(Math.pow(n,1/3)))),meat=residual.reduce((sum,value,index)=>sum+z[index]*z[index]*value*value,0);
- let robustMeat=meat;
- for(let lag=1;lag<=lagLimit;lag++){const weight=1-lag/(lagLimit+1);let cross=0;for(let index=lag;index<n;index++)cross+=z[index]*residual[index]*z[index-lag]*residual[index-lag];robustMeat+=2*weight*cross}
- const variance=Math.max(0,robustMeat*(n/(n-2))/(sxx*sxx)),se=Math.sqrt(variance);return {slopeKgPerDay:slope,standardErrorKgPerDay:se,tStatistic:se>0?slope/se:null,observations:n,lagLimit};
-}
-function dynamicTdeeMissingRunSummary(dailyRows,maximumRunDays= DYNAMIC_TDEE_D2_RULES.maximumMissingRunDays){
- const missing=(Array.isArray(dailyRows)?dailyRows:[]).filter(day=>!day.eligible),runs=[];let current=[];
- for(const day of Array.isArray(dailyRows)?dailyRows:[]){if(!day.eligible)current.push(day);else if(current.length){runs.push(current);current=[]}}
- if(current.length)runs.push(current);
- const bridgeDates=[];
- for(const run of runs){
-  if(run.length<=maximumRunDays||!run.every(day=>day.bridgeable===true))continue;
-  const needed=Math.ceil((run.length-maximumRunDays)/(maximumRunDays+1));
-  for(let index=1;index<=needed;index++){
-   const bridgeIndex=Math.min(run.length-1,index*(maximumRunDays+1)-1),date=run[bridgeIndex]?.date;
-   if(date)bridgeDates.push(date);
-  }
+ // Starting point: Mifflin–St Jeor × PAL 1.6, about 10% lower because logged intake usually runs low.
+ const y0=observations[0].kg,known=missing.length===0,height=config.heightCm??170,age=config.ageYears??40;
+ const mifflin=9.99*y0+6.25*height-4.92*age+(config.modelSexParameterization==="male"?5:config.modelSexParameterization==="female"?-161:-78);
+ const rmr=config.measuredRestingMetabolicRateKcalPerDay??mifflin,priorMeanKcal=rules.priorLoggedFactor*rules.priorPal*rmr;
+ let fatFraction=0.28,fatFractionSd=0.08,fluid0=0.2*y0,fluidSd=1.5,bodyFatDate=null,bodyFatFraction=null;
+ if(known){
+  const bmi=y0/Math.pow(height/100,2),jackson=(config.modelSexParameterization==="male"?0.14*age+37.31*Math.log(bmi)-103.94:0.14*age+39.96*Math.log(bmi)-102.01)/100;
+  if(jackson>0.03&&jackson<0.7){fatFraction=jackson;fatFractionSd=0.05}
+  const silva=config.modelSexParameterization==="male"?0.025*age+9.57*height/100+0.191*y0-12.4:5.98*height/100+0.167*y0-4;
+  if(silva>0.1*y0&&silva<0.4*y0){fluid0=silva;fluidSd=1}
  }
- const bridgeSet=new Set(bridgeDates),bridgedRuns=[];current=[];
- for(const day of Array.isArray(dailyRows)?dailyRows:[]){
-  if(!day.eligible&&!bridgeSet.has(day.date))current.push(day);
-  else if(current.length){bridgedRuns.push(current);current=[]}
+ if(config.initialBodyFatPercent!==null&&validIsoDate(config.initialBodyFatMeasurementDate)&&config.initialBodyFatMeasurementDate<=endDate){
+  // The latest body-fat reading re-initialises composition: at the start, or on its date as an observation.
+  if(config.initialBodyFatMeasurementDate<=start){fatFraction=config.initialBodyFatPercent/100;fatFractionSd=0.03}else{bodyFatDate=config.initialBodyFatMeasurementDate;bodyFatFraction=config.initialBodyFatPercent/100}
  }
- if(current.length)bridgedRuns.push(current);
- const originalLengths=runs.map(run=>run.length),bridgedLengths=bridgedRuns.map(run=>run.length),longestOriginal=originalLengths.length?Math.max(...originalLengths):0,longestAfter=bridgedLengths.length?Math.max(...bridgedLengths):0;
- return {missingDays:missing.length,runCount:runs.length,oneDayRuns:originalLengths.filter(value=>value===1).length,twoToThreeDayRuns:originalLengths.filter(value=>value>=2&&value<=3).length,fourToSevenDayRuns:originalLengths.filter(value=>value>=4&&value<=7).length,eightToFourteenDayRuns:originalLengths.filter(value=>value>=8&&value<=14).length,overFourteenDayRuns:originalLengths.filter(value=>value>14).length,longestRunDays:longestOriginal,longestRunDaysAfterBridging:longestAfter,syntheticBridgeMarkers:bridgeDates.length,syntheticBridgeDates:bridgeDates};
-}
-function dynamicTdeeZeroIntakeRunSummary(dailyRows){
- let current=0,maximum=0,runCount=0;
- for(const day of Array.isArray(dailyRows)?dailyRows:[]){if(day.eligible&&day.kcal===0){current++;maximum=Math.max(maximum,current)}else if(current){runCount++;current=0}}
- if(current)runCount++;
- return {zeroIntakeDays:(Array.isArray(dailyRows)?dailyRows:[]).filter(day=>day.eligible&&day.kcal===0).length,zeroIntakeRunCount:runCount,maximumConsecutiveZeroIntakeDays:maximum};
-}
-function dynamicTdeeScenarioIntakes(dailyRows,observedMean,missingMultiplier,reportedMultiplier){
- return dailyRows.map(day=>(day.eligible?day.kcal:observedMean*missingMultiplier)*reportedMultiplier);
-}
-function dynamicTdeeFitResidualDiagnostics(observations,simulation,initialDate){
- const residuals=observations.map(point=>point.kg-simulation.trajectory[dayDifference(initialDate,point.date)].bodyWeightKg),x=observations.map(point=>dayDifference(initialDate,point.date)),xm=x.reduce((sum,value)=>sum+value,0)/x.length,ym=residuals.reduce((sum,value)=>sum+value,0)/residuals.length;
- const denominator=x.reduce((sum,value)=>sum+Math.pow(value-xm,2),0),slope=denominator?x.reduce((sum,value,index)=>sum+(value-xm)*(residuals[index]-ym),0)/denominator:0;
- const squared=residuals.reduce((sum,value)=>sum+value*value,0),rmse=Math.sqrt(squared/residuals.length),bias=ym,mae=residuals.reduce((sum,value)=>sum+Math.abs(value),0)/residuals.length,trend=dynamicTdeeTrendDiagnostics(observations.map((point,index)=>({date:point.date,kg:residuals[index]})));
- return {residuals,rmseKg:rmse,meanBiasKg:bias,meanAbsoluteErrorKg:mae,linearResidualDriftKgPerDay:slope,linearResidualDriftStandardErrorKgPerDay:trend.standardErrorKgPerDay,linearResidualDriftTStatistic:trend.tStatistic,lagOneResidualCorrelation:maintenancePearsonLagOne(residuals)};
-}
-function calibrateDynamicTDEE(profileData,modelInputs,startDate,endDate,options={}){
- const source=profileData&&typeof profileData==='object'?profileData:{},foods=Array.isArray(source.foods)?source.foods:[],weights=Array.isArray(source.weightEntries)?source.weightEntries:[],events=Array.isArray(source.loggingQualityEvents)?source.loggingQualityEvents:[],config=normalizeEnergyModelInputs(modelInputs),profileId=String(source.profileId||'unknown-profile'),rules=DYNAMIC_TDEE_D2_RULES;
- const calendarDays=validIsoDate(startDate)&&validIsoDate(endDate)&&startDate<=endDate?dayDifference(startDate,endDate)+1:0;
- const result={estimator:'D2-hall2011-dynamic-tdee-v1',modelId:'hall-2011-adult-forward-v1',profileId,readinessState:'insufficient',confidenceState:'not_estimated',estimate:null,baselineParameter:{name:'physicalActivityLevel',fittedPAL:null,configuredPAL:config.physicalActivityLevel},baselineExpenditure:null,intervals:{90:null,95:null},dynamicExpenditureTrajectory:null,observedWeightTrajectory:[],baselineMissingDayScenario:null,observationDates:{requestedStart:validIsoDate(startDate)?startDate:null,requestedEnd:validIsoDate(endDate)?endDate:null,calibrationStart:null,calibrationEnd:validIsoDate(endDate)?endDate:null},diaryCoverage:null,weightFit:null,counts:null,missingDaySensitivity:[],reportedIntakeSensitivity:[],cycleAdjustment:{applied:false,reason:'Phase B cycle-pattern analysis is exploratory and is not a validated fluid-weight correction. No cycle-derived adjustment is applied.'},thresholds:{...rules},reasonCodes:[],assumptions:[
-  'Only one unknown model parameter is fitted: the baseline physical activity level (PAL). D2 does not require a configured PAL. Age, height, model equation parameterization, resting metabolic rate and initial body composition remain fixed at the supplied Phase C inputs or its documented initialization equations.',
-  'The base-case estimate assumes that recorded calories on explicitly Complete eligible days equal actual intake. This assumption cannot be tested from these records.',
-  'Unobserved, Partial, Not confirmed, explicitly excluded and integrity-blocked dates are never treated as observed zero intake. They appear only in explicitly labelled missing-day sensitivity scenarios.',
-  'Missing-day scenarios use 80%, 100% and 120% of the observed eligible-day mean. These are engineering sensitivity perturbations, not empirical bounds or imputed diary entries.',
-  'Reporting sensitivity tests assumed actual intake at 80%, 90%, 100%, 110% and 120% of recorded intake. Below 100% represents possible over-reporting; above 100% represents possible under-reporting. These are hypothetical scenarios, not estimates of an individual reporting error.',
-  'Daily sodium deviations are held at zero and carbohydrate energy fraction at the configured Phase C baseline because the existing food records do not distinguish absent nutrient detail from an entered zero. Transient water variation is handled as correlated robust weight-observation residuals.',
-  'Recorded zero-intake days are passed to the Hall model unchanged. This establishes mathematical/numerical handling for the tested horizon, not clinical validation for prolonged fasting. Longer zero-intake sequences may stop when a physiological compartment reaches a non-admissible boundary; no intake floor or clipping is applied.',
-  'No activity-change parameter, reporting-bias parameter, or body-composition parameter is fitted. Changes in activity, reporting accuracy and model misspecification can produce similar weight trajectories.',
-  'The reported baseline expenditure is conditional on the single-PAL Hall model and the fixed physiological inputs. It is not a direct measurement of actual TDEE.',
-  'Synthetic linearly interpolated weight records are used only to bridge the 14-day data-gap eligibility check. They are excluded from PAL fitting, training/holdout splits, residual diagnostics, bootstrap and uncertainty intervals; they add no independent empirical evidence.',
-  'Synthetic diary gap-bridge markers split long runs of wholly unobserved dates only for the maximum-run eligibility check. They do not mark dates Complete, add diary entries or calories, increase coverage, or enter intake averages and uncertainty calculations.'
- ],caveats:[
-  'Diary completeness is not diary accuracy. Systematic under-reporting or over-reporting is not identifiable separately from baseline expenditure using diary intake and scale weight alone.',
-  'Unobserved activity changes are not measured by the current workout records. A single constant PAL cannot reconstruct activity changes; held-out prediction and residual-drift checks can reject some but not all such cases.',
-  'Body composition and resting metabolic rate are fixed inputs or population-regression estimates. Their individual uncertainty, and error in the initial weight anchor used to initialize the forward model, are not included in the reported weight-observation interval.',
-  'Sodium and carbohydrate changes can move scale weight through fluid compartments in the Hall model, but the existing diary fields do not reliably indicate whether nutrient zeros mean absent data. Their daily variation is therefore not inferred.',
-  'The Hall equations can numerically represent isolated and repeated zero-intake inputs over tested finite horizons, but this is not evidence that the model is clinically validated as a prolonged-fasting estimator. When tissue compartments become non-admissible, simulation is refused without clipping.',
-  'The model response to sustained energy imbalance is slow; Hall et al. report a roughly one-year half-time for the adult body-weight response. Short records cannot reliably identify baseline expenditure.',
-  'An uncertainty interval captures the fitted parameter uncertainty under this model and residual process. It does not include systematic reporting bias, unobserved activity changes, or all physiological model uncertainty.',
-  'Synthetic linearly interpolated weight records are used only to bridge the 14-day data-gap eligibility check. They are excluded from PAL fitting, training/holdout splits, residual diagnostics, bootstrap and uncertainty intervals; they add no independent empirical evidence.',
-  'Synthetic diary gap-bridge markers split long runs of wholly unobserved dates only for the maximum-run eligibility check. They do not mark dates Complete, add diary entries or calories, increase coverage, or enter intake averages and uncertainty calculations.'
- ]};
- const refuse=code=>{if(!result.reasonCodes.includes(code))result.reasonCodes.push(code);return result};
- if(!calendarDays||calendarDays>3650)return refuse('valid_observation_period_of_365_to_3650_days_required');
- if(endDate>today())return refuse('observation_period_cannot_end_in_future');
- if(calendarDays<rules.minimumCalendarDays)return refuse('observation_period_too_short');
- const inputErrors=energyModelInputValidationErrors(modelInputs);if(inputErrors.length)return refuse('invalid_or_incomplete_phase_c_inputs');
- const modelMissing=energyModelDynamicCalibrationInputsMissing(config);if(modelMissing.length)return refuse('missing_phase_c_physiological_inputs');
- const eventsByDate=maintenanceLatestEvents(events),globalIntegrity=getLoggingGlobalIntegrityIssues(foods),validWeights=weights.filter(row=>validIsoDate(row?.date)&&row.date>=startDate&&row.date<=endDate&&row?.kg!==null&&row?.kg!==undefined&&row?.kg!==''&&Number.isFinite(Number(row.kg))&&Number(row.kg)>0),invalidWeightRows=weights.filter(row=>validIsoDate(row?.date)&&row.date>=startDate&&row.date<=endDate&&!((row?.kg!==null&&row?.kg!==undefined&&row?.kg!==''&&Number.isFinite(Number(row.kg))&&Number(row.kg)>0))).length,invalidWeightDateRows=weights.filter(row=>!validIsoDate(row?.date)).length;
- const actualWeightRows=validWeights.filter(row=>!analyticsIsSyntheticWeightEntry(row)),syntheticWeightRows=validWeights.filter(analyticsIsSyntheticWeightEntry),weightObservations=analyticsUniqueWeightMeasurements(actualWeightRows),gapCoverageObservations=analyticsUniqueWeightMeasurements(validWeights,{includeSynthetic:true}),weightSpan=weightObservations.length>1?dayDifference(weightObservations[0].date,weightObservations[weightObservations.length-1].date):0,weightGaps=gapCoverageObservations.slice(1).map((point,index)=>dayDifference(gapCoverageObservations[index].date,point.date)),maximumWeightGap=weightGaps.length?Math.max(...weightGaps):null,actualWeightGaps=weightObservations.slice(1).map((point,index)=>dayDifference(weightObservations[index].date,point.date)),maximumObservedWeightGap=actualWeightGaps.length?Math.max(...actualWeightGaps):null;
- result.observedWeightTrajectory=weightObservations.map(point=>({date:point.date,observedWeightKg:point.kg,sourceMeasurementCount:point.sourceCount}));
- result.counts={calendarDays,weightMeasurementDays:weightObservations.length,rawWeightRecords:actualWeightRows.length,syntheticWeightBridgeEntries:syntheticWeightRows.length,collapsedSameDayWeightRecords:actualWeightRows.length-weightObservations.length,weightObservationSpanDays:weightSpan,maximumWeightGapDays:maximumWeightGap,maximumObservedWeightGapDays:maximumObservedWeightGap,invalidWeightRows,weightRowsWithInvalidDates:invalidWeightDateRows,globalFoodIntegrityIssues:globalIntegrity.total};
- result.weightGapCoverage={maximumObservedGapDays:maximumObservedWeightGap,maximumGapAfterInterpolationDays:maximumWeightGap,maximumAllowedGapDays:rules.maximumWeightMeasurementGapDays,syntheticEntriesUsed:syntheticWeightRows.length,syntheticValuesUsedForEstimation:false};
- if(invalidWeightRows||invalidWeightDateRows)return refuse('invalid_weight_records_in_profile_or_period');
- if(globalIntegrity.total)return refuse('profile_food_integrity_issues');
- if(weightObservations.length<rules.minimumWeightMeasurementDays)return refuse('insufficient_weight_measurement_days');
- if(weightSpan<rules.minimumWeightObservationSpanDays)return refuse('insufficient_weight_observation_span');
- if(maximumWeightGap===null||maximumWeightGap>rules.maximumWeightMeasurementGapDays)return refuse('weight_measurement_gap_too_long');
- const initialWeight=weightObservations[0],initialDate=initialWeight.date;
- if(dayDifference(startDate,initialDate)>rules.maximumEndpointWeightGapDays||dayDifference(weightObservations[weightObservations.length-1].date,endDate)>rules.maximumEndpointWeightGapDays)return refuse('weight_measurements_do_not_cover_interval_endpoints');
- result.observationDates.calibrationStart=initialDate;
- const effectiveCalendarDays=dayDifference(initialDate,endDate)+1;if(effectiveCalendarDays<rules.minimumCalendarDays)return refuse('effective_calibration_period_too_short');
- let eligible=[],complete=0,partial=0,notConfirmed=0,excluded=0,hardIssueDays=0,softFlagDays=0,weekdayEligible=0,weekendEligible=0,weekdayTotal=0,weekendTotal=0,zeroIntakeDays=0;
- const dailyRows=[],foodDatesWithEntries=new Set(foods.map(entry=>entry?.date).filter(validIsoDate));
- for(let offset=0;offset<effectiveCalendarDays;offset++){
-  const date=addIsoDays(initialDate,offset),day=maintenanceDayDecision(date,foods,eventsByDate,globalIntegrity),weekend=[0,6].includes(new Date(date+'T12:00:00').getDay());
-  if(weekend)weekendTotal++;else weekdayTotal++;
-  if(day.status==='complete')complete++;else if(day.status==='partial')partial++;else notConfirmed++;
-  if(day.decision==='exclude')excluded++;
-  const hard=getLoggingEntryIntegrityFlags(date,foods),total=day.status==='complete'&&day.decision!=='exclude'&&!hard.length?loggingQualityDayTotal(date,foods):null;
-  const isEligible=day.status==='complete'&&day.decision!=='exclude'&&!hard.length&&total!==null;
-  if(hard.length)hardIssueDays++;
-  if(isEligible){
-   if(total<=0)zeroIntakeDays++;
-   eligible.push({date,kcal:total,decision:day.decision});if(weekend)weekendEligible++;else weekdayEligible++;
-   const rows=foods.filter(row=>row?.date===date);if(rows.length>1&&(()=>{const signatures=new Set(rows.map(loggingQualityDuplicateSignature));return signatures.size<rows.length})())softFlagDays++;
-  }
-  dailyRows.push({date,eligible:isEligible,kcal:isEligible?total:null,status:day.status,decision:day.decision,hardIntegrity:hard.length>0,bridgeable:day.status==='not_confirmed'&&day.decision!=='exclude'&&!hard.length&&!foodDatesWithEntries.has(date)});
- }
- const coverage=eligible.length/effectiveCalendarDays,weekdayCoverage=weekdayTotal?weekdayEligible/weekdayTotal:0,weekendCoverage=weekendTotal?weekendEligible/weekendTotal:0,coverageDifference=Math.abs(weekdayCoverage-weekendCoverage),missingRuns=dynamicTdeeMissingRunSummary(dailyRows,rules.maximumMissingRunDays),zeroRuns=dynamicTdeeZeroIntakeRunSummary(dailyRows),observedMean=eligible.length?eligible.reduce((sum,item)=>sum+item.kcal,0)/eligible.length:null;
- result.counts={...result.counts,effectiveCalendarDays,completeDiaryDays:complete,completeDiaryDayPercent:complete/effectiveCalendarDays*100,eligibleCompleteDays:eligible.length,eligibleDayPercent:coverage*100,partialDays:partial,notConfirmedDays:notConfirmed,unconfirmedDays:partial+notConfirmed,explicitlyExcludedDays:excluded,hardIntegrityDays:hardIssueDays,softDuplicateFlaggedEligibleDays:softFlagDays,weekdayCoveragePercent:weekdayCoverage*100,weekendCoveragePercent:weekendCoverage*100,maximumConsecutiveNonEligibleDays:missingRuns.longestRunDays,maximumConsecutiveNonEligibleDaysAfterBridging:missingRuns.longestRunDaysAfterBridging,syntheticDiaryGapBridgeMarkers:missingRuns.syntheticBridgeMarkers,missingRunDistribution:missingRuns,zeroCalorieCompleteDays:zeroRuns.zeroIntakeDays,maximumConsecutiveZeroCalorieCompleteDays:zeroRuns.maximumConsecutiveZeroIntakeDays};
- result.diaryCoverage={eligibleDayPercent:coverage*100,completeDayPercent:complete/effectiveCalendarDays*100,weekdayCoveragePercent:weekdayCoverage*100,weekendCoveragePercent:weekendCoverage*100,weekdayWeekendDifferencePercentagePoints:coverageDifference*100,missingRunDistribution:missingRuns};
- result.baselineMissingDayScenario={applied:missingRuns.missingDays>0,missingDays:missingRuns.missingDays,assumedDailyIntakeKcal:missingRuns.missingDays>0?observedMean:null,assumption:missingRuns.missingDays>0?'For the central conditional fit only, each unobserved day is assigned 100% of the observed eligible-day mean as an explicitly labelled scenario. This is not an imputed diary record or a claim about actual intake.': 'No missing-day intake assumption was needed.'};
- const sufficiency=[[coverage>=rules.minimumEligibleDiaryCoverage,'insufficient_complete_diary_coverage'],[weekdayCoverage>=rules.minimumWeekdayCoverage,'insufficient_weekday_coverage'],[weekendCoverage>=rules.minimumWeekendCoverage,'insufficient_weekend_coverage'],[coverageDifference<=rules.maximumWeekdayWeekendCoverageDifference,'weekday_weekend_coverage_imbalance'],[missingRuns.longestRunDaysAfterBridging<=rules.maximumMissingRunDays,'missing_diary_run_too_long']];
- for(const [ok,code] of sufficiency)if(!ok)result.reasonCodes.push(code);
- if(!eligible.length||!Number.isFinite(observedMean)||observedMean<=0)return refuse('no_usable_complete_diary_intake');
- if(result.reasonCodes.length)return result;
- let applicability=[];try{applicability=hall2011ModelApplicabilityErrors(config,initialWeight.kg)}catch{};if(applicability.length)return refuse('phase_c_model_not_applicable_to_initial_measurement');
- if((config.initialBodyFatPercent!==null&&config.initialBodyFatMeasurementDate!==initialDate)||(config.measuredRestingMetabolicRateKcalPerDay!==null&&config.measuredRestingMetabolicRateDate!==initialDate))return refuse('manual_physiological_measurements_do_not_match_initial_weight_date');
- const allIndices=weightObservations.map((_,index)=>index),trainCount=Math.max(2,Math.floor(weightObservations.length*rules.trainingFraction)),holdoutIndices=allIndices.slice(trainCount),trainingObservations=weightObservations.slice(0,trainCount),trainingScale=dynamicTdeeRobustScale(trainingObservations),scale=dynamicTdeeRobustScale(weightObservations);
- result.weightFit={trainingRobustObservationScaleKg:trainingScale,robustObservationScaleKg:scale,method:'Huber robust loss with deterministic calendar-gap-scaled AR(1) parametric residual bootstrap; only actual weigh-ins enter training, holdout evaluation, model fitting and bootstrap; synthetic interpolations are used only for the 14-day gap-coverage eligibility check'};
- if(trainingScale>=rules.robustScaleCeilingKg||scale>=rules.robustScaleCeilingKg)return refuse('weight_observation_variability_too_high_for_calibration');
- if(holdoutIndices.length<rules.minimumHeldOutWeightMeasurements)return refuse('insufficient_held_out_weight_measurements');
- const centralIntakes=dynamicTdeeScenarioIntakes(dailyRows,observedMean,1,1),trainFit=dynamicTdeeFitPal(config,initialWeight.kg,initialDate,centralIntakes,weightObservations,allIndices.slice(0,trainCount),trainingScale);
- if(!Number.isFinite(trainFit.pal)||trainFit.pal<=rules.palMinimum+0.03||trainFit.pal>=rules.palMaximum-0.03)return refuse('baseline_activity_parameter_not_identified_within_supported_range');
- // Held-out observations are evaluated against the forward trajectory without refitting.
- const heldOutResiduals=holdoutIndices.map(index=>weightObservations[index].kg-trainFit.simulation.trajectory[dayDifference(initialDate,weightObservations[index].date)].bodyWeightKg),heldOutRmse=Math.sqrt(heldOutResiduals.reduce((sum,value)=>sum+value*value,0)/heldOutResiduals.length),heldOutBias=heldOutResiduals.reduce((sum,value)=>sum+value,0)/heldOutResiduals.length,heldOutMae=heldOutResiduals.reduce((sum,value)=>sum+Math.abs(value),0)/heldOutResiduals.length,heldOutTrend=dynamicTdeeTrendDiagnostics(holdoutIndices.map((index,i)=>({date:weightObservations[index].date,kg:heldOutResiduals[i]})));
- result.weightFit.heldOut={trainingMeasurements:trainCount,heldOutMeasurements:holdoutIndices.length,rmseKg:heldOutRmse,meanBiasKg:heldOutBias,meanAbsoluteErrorKg:heldOutMae,trainingPAL:trainFit.pal,residualDriftKgPerDay:heldOutTrend.slopeKgPerDay,residualDriftStandardErrorKgPerDay:heldOutTrend.standardErrorKgPerDay,residualDriftTStatistic:heldOutTrend.tStatistic};
- if(heldOutRmse>rules.maximumHeldOutRmseKg||Math.abs(heldOutBias)>rules.maximumHeldOutAbsoluteBiasKg)return refuse('held_out_trajectory_prediction_failed');
- if(Number.isFinite(heldOutTrend.tStatistic)&&Math.abs(heldOutTrend.tStatistic)>3.2&&Math.abs(heldOutTrend.slopeKgPerDay)>rules.maximumResidualDriftKgPerDay)return refuse('held_out_residual_trend_suggests_activity_change_or_model_mismatch');
- const fullFit=dynamicTdeeFitPal(config,initialWeight.kg,initialDate,centralIntakes,weightObservations,allIndices,scale);
- if(!Number.isFinite(fullFit.pal)||fullFit.pal<=rules.palMinimum+0.03||fullFit.pal>=rules.palMaximum-0.03)return refuse('baseline_activity_parameter_at_boundary');
- const fullDiagnostics=dynamicTdeeFitResidualDiagnostics(weightObservations,fullFit.simulation,initialDate);
- result.weightFit={...result.weightFit,fullFitRmseKg:fullDiagnostics.rmseKg,fullFitMeanBiasKg:fullDiagnostics.meanBiasKg,fullFitMeanAbsoluteErrorKg:fullDiagnostics.meanAbsoluteErrorKg,residualDriftKgPerDay:fullDiagnostics.linearResidualDriftKgPerDay,lagOneResidualCorrelation:fullDiagnostics.lagOneResidualCorrelation};
- if(Number.isFinite(fullDiagnostics.linearResidualDriftTStatistic)&&Math.abs(fullDiagnostics.linearResidualDriftTStatistic)>3.2&&Math.abs(fullDiagnostics.linearResidualDriftKgPerDay)>rules.maximumResidualDriftKgPerDay)return refuse('systematic_weight_residual_drift_suggests_model_mismatch_or_activity_change');
- const sensitivity=[];
- for(const missingMultiplier of rules.missingDayMultipliers){const intakes=dynamicTdeeScenarioIntakes(dailyRows,observedMean,missingMultiplier,1),fit=dynamicTdeeFitPal(config,initialWeight.kg,initialDate,intakes,weightObservations,allIndices,scale);sensitivity.push({missingDayIntakeMultiplier:missingMultiplier,reportedIntakeMultiplier:1,assumption:`Unobserved dates use ${Math.round(missingMultiplier*100)}% of observed eligible-day mean as an explicit sensitivity scenario`,baselinePAL:fit.pal,baselineExpenditureKcalPerDay:Number.isFinite(fit.pal)?fit.rmr*fit.pal:null})}
- result.missingDaySensitivity=sensitivity;
- const estimates=sensitivity.map(item=>item.baselineExpenditureKcalPerDay).filter(Number.isFinite),scenarioSpread=estimates.length>1?((Math.max(...estimates)-Math.min(...estimates))/(fullFit.rmr*fullFit.pal))*100:0;
- result.missingDaySensitivitySpreadPercent=scenarioSpread;
- for(const multiplier of rules.reportedIntakeMultipliers){const intakes=dynamicTdeeScenarioIntakes(dailyRows,observedMean,1,multiplier),fit=dynamicTdeeFitPal(config,initialWeight.kg,initialDate,intakes,weightObservations,allIndices,scale),interpretation=multiplier===1?'Recorded calories are assumed to equal actual intake':multiplier<1?`Actual intake is hypothetically set to ${Math.round(multiplier*100)}% of logged intake; this explores possible over-reporting, not a measured reporting error`:`Actual intake is hypothetically set to ${Math.round(multiplier*100)}% of logged intake; this explores possible under-reporting, not a measured reporting error`;result.reportedIntakeSensitivity.push({assumedActualToRecordedIntakeMultiplier:multiplier,assumedReportedIntakeMultiplier:multiplier,baselinePAL:fit.pal,baselineExpenditureKcalPerDay:Number.isFinite(fit.pal)?fit.rmr*fit.pal:null,interpretation})}
- if(scenarioSpread>rules.maximumMissingScenarioSpreadPercent)return refuse('missing_day_assumptions_change_estimate_too_much');
- const requestedReplicates=options&&Number.isInteger(options.bootstrapReplicates)?options.bootstrapReplicates:rules.bootstrapReplicates,replicates=Math.max(rules.minimumBootstrapReplicates,Math.min(rules.maximumBootstrapReplicates,requestedReplicates)),seed=maintenanceSeed(profileId,initialDate,endDate,weightObservations.map(point=>({date:point.date,kg:point.kg}))),intervals=dynamicTdeeBootstrapIntervals(config,initialWeight.kg,initialDate,centralIntakes,weightObservations,fullFit,scale,seed,replicates);
- result.weightFit.bootstrap={available:intervals.available,successful:intervals.successful,requested:intervals.requested,dependenceModel:intervals.dependenceModel,estimatedLagOneCorrelation:intervals.estimatedLagOneCorrelation,typicalMeasurementGapDays:intervals.typicalMeasurementGapDays,innovationScaleKg:intervals.innovationScaleKg,intervalExpansionFactor:intervals.intervalExpansionFactor};
- if(!intervals.available)return refuse(intervals.reason);
- const baseline=fullFit.rmr*fullFit.pal,convert=pal=>pal*fullFit.rmr,ci90={lowerPAL:intervals.lower90,upperPAL:intervals.upper90,lowerKcalPerDay:convert(intervals.lower90),upperKcalPerDay:convert(intervals.upper90)},ci95={lowerPAL:intervals.lower95,upperPAL:intervals.upper95,lowerKcalPerDay:convert(intervals.lower95),upperKcalPerDay:convert(intervals.upper95)};
- if(ci95.lowerPAL<=rules.palMinimum||ci95.upperPAL>=rules.palMaximum)return refuse('baseline_activity_parameter_interval_reaches_bounds');
- if((ci95.upperKcalPerDay-ci95.lowerKcalPerDay)/baseline>0.25)return refuse('baseline_expenditure_interval_too_wide_for_reliable_estimate');
- result.baselineParameter={name:'physicalActivityLevel',fittedPAL:fullFit.pal,configuredPAL:config.physicalActivityLevel,lower90PAL:ci90.lowerPAL,upper90PAL:ci90.upperPAL,lower95PAL:ci95.lowerPAL,upper95PAL:ci95.upperPAL};
- result.baselineExpenditure={label:'Model-calibrated baseline expenditure at the initial-weight date',kcalPerDay:baseline,lower90KcalPerDay:ci90.lowerKcalPerDay,upper90KcalPerDay:ci90.upperKcalPerDay,lower95KcalPerDay:ci95.lowerKcalPerDay,upper95KcalPerDay:ci95.upperKcalPerDay,restingMetabolicRateKcalPerDay:fullFit.rmr,method:'Single-parameter PAL calibration against the Hall 2011 adult forward model; conditional on recorded intake, fixed physiological inputs and constant activity'};
- result.intervals={90:ci90,95:ci95,method:'Deterministic calendar-gap-scaled parametric AR(1) residual bootstrap fitted to ordered weight-measurement residuals; same-date raw measurements are only median-aggregated for fitting'};
- result.observedWeightTrajectory=weightObservations.map(point=>{const modelled=fullFit.simulation.trajectory[dayDifference(initialDate,point.date)];return {date:point.date,observedWeightKg:point.kg,modelledWeightKg:modelled.bodyWeightKg,residualKg:point.kg-modelled.bodyWeightKg,sourceMeasurementCount:point.sourceCount}});
- result.dynamicExpenditureTrajectory=fullFit.simulation.trajectory.slice(1).map((point,index)=>({date:addIsoDays(initialDate,index),day:index,modelledWeightKg:point.bodyWeightKg,modelledExpenditureKcalPerDay:point.energyExpenditureKcalPerDay}));
- result.weightFit.fullFitPal=fullFit.pal;
- result.weightFit.bootstrapDependenceModel=intervals.dependenceModel;
- result.weightFit.bootstrapReplicates=intervals.successful;
- result.modelInputsUsed={ageYears:config.ageYears,heightCm:config.heightCm,modelSexParameterization:config.modelSexParameterization,initialBodyFatPercent:fullFit.simulation.initialization.initialBodyFatPercent,initialBodyFatSource:fullFit.simulation.initialization.initialBodyFatSource,measuredRestingMetabolicRate:config.measuredRestingMetabolicRateKcalPerDay!==null,baselineCarbohydrateEnergyFraction:config.baselineCarbohydrateEnergyFraction};
- result.readinessState='ready';result.confidenceState='conditional';result.estimate={baselinePAL:fullFit.pal,baselineExpenditureKcalPerDay:baseline,interpretation:'Conditional model estimate, not a direct metabolic measurement',missingDayScenario:result.baselineMissingDayScenario,recordedIntakeAccuracyAssumed:true,systematicUnderReportingEstimated:false};
+ const firstMonth=raw.slice(0,28),carbBaseFraction=medianValue(firstMonth.filter(d=>d.kind==="complete"&&d.carbFraction!==null).map(d=>d.carbFraction))??config.baselineCarbohydrateEnergyFraction??0.5,sodiumBase=medianValue(firstMonth.filter(d=>d.sodiumMg!==null).map(d=>d.sodiumMg));
+ const carbBaseKcal=Math.max(50,carbBaseFraction*priorMeanKcal);
+ result.days=raw.map((day,i)=>{
+  const recent=raw.slice(Math.max(0,i-28),i),completeTotals=recent.filter(d=>d.kind==="complete"&&d.logged>0).map(d=>d.logged),typical=completeTotals.length>=4?medianValue(completeTotals):priorMeanKcal;
+  const recentCarb=recent.filter(d=>d.carbFraction!==null).map(d=>d.carbFraction),carbFraction=day.carbFraction??(recentCarb.length?medianValue(recentCarb):carbBaseFraction);
+  return {date:day.date,dow:day.dow,kind:day.kind,logged:day.logged,typical,gap:Math.max(typical-day.logged,0.15*typical),carbFraction:Math.max(0.02,carbFraction),sodiumDeltaMg:day.sodiumMg!==null&&sodiumBase!==null?Math.max(-6000,Math.min(6000,day.sodiumMg-sodiumBase)):0,weightKg:day.weightKg,bodyFatFraction:day.date===bodyFatDate?bodyFatFraction:null};
+ });
+ result.setup={initialWeightKg:y0,fatFraction,fatFractionSd,glycogen0:HALL2011_CONSTANTS.initialGlycogenKg,fluid0,fluidSd,kG:carbBaseKcal/Math.pow(HALL2011_CONSTANTS.initialGlycogenKg,2),carbBaseKcal,activityPerKg:Math.max(0,((1-HALL2011_CONSTANTS.betaTEF)*rules.priorPal-1)*rmr/y0),priorMeanKcal,priorSdKcal:known?rules.priorSdKcal:rules.priorSdWithoutProfileKcal};
+ result.status="ready";result.start=start;
  return result;
 }
-
+// What the "Building your estimate" state still needs, from the last 14 days and the interval width.
+function maintenanceModelNeeds(days,end,halfWidth95,missingInputs,rules){
+ const recent=days.slice(Math.max(0,end-13),end+1),weighIns=recent.filter(d=>Number.isFinite(d.weightKg)).length,complete=recent.filter(d=>d.kind==="complete").length,needs=[];
+ if(weighIns<8)needs.push("weigh_ins");
+ if(complete<7)needs.push("complete_days");
+ if(missingInputs.length)needs.push("profile_inputs");
+ const elapsed=end+1,ratio=halfWidth95/rules.showHalfWidth95Kcal,weeks=elapsed>=14&&ratio>1?Math.max(1,Math.min(12,Math.ceil(elapsed*(Math.pow(ratio,2/3)-1)/7))):null;
+ return {needs,weeks};
+}
+// Top-level: the estimate as of `endDate` (and, for validation, at earlier checkpoint dates), with the
+// smoothed history from `options.historyStart`.
+function estimateMaintenanceModel(profileData,endDate,options={}){
+ const rules=MAINTENANCE_MODEL_RULES,prep=maintenanceModelPrepare(profileData,endDate,rules),profileId=String(profileData?.profileId||"unknown-profile");
+ const base={version:rules.version,profileId,asOf:endDate,start:prep.start,counts:prep.counts,profileInputsMissing:prep.profileInputsMissing,showHalfWidth95Kcal:rules.showHalfWidth95Kcal};
+ if(prep.status!=="ready")return {...base,status:"insufficient",reason:prep.reason,checkpoints:[]};
+ const days=prep.days,last=days.length-1,index=date=>dayDifference(prep.start,date);
+ const checkpoints=(Array.isArray(options.checkpointDates)?options.checkpointDates:[]).filter(date=>validIsoDate(date)&&index(date)>=0&&index(date)<last).map(index);
+ const historyFrom=validIsoDate(options.historyStart)?Math.max(0,Math.min(last,index(options.historyStart))):0;
+ const round=v=>Math.round(v),summaries=maintenanceModelEstimate(days,prep.setup,{checkpoints:[...checkpoints,last],historyFrom});
+ const shape=summary=>{
+  const ready=summary.halfWidth95<rules.showHalfWidth95Kcal,needs=ready?null:maintenanceModelNeeds(days,summary.endIndex,summary.halfWidth95,prep.profileInputsMissing,rules),check=summary.predictionCheck;
+  return {date:summary.date,status:ready?"ready":"building",kcalPerDay:round(summary.kcalPerDay),lower90:round(summary.lower90),upper90:round(summary.upper90),lower95:round(summary.lower95),upper95:round(summary.upper95),halfWidth95:round(summary.halfWidth95),
+   noiseSdKg:summary.noiseSdKg,trendWeightKg:summary.trendWeightKg,needs:needs?.needs||[],weeksToEstimate:needs?.weeks??null,
+   predictionCheck:{count:check.count,rmsErrorKg:check.rmsErrorKg,meanZ2:check.meanZ2,inflation:check.inflation,misfit:check.misfit}};
+ };
+ const current=summaries[summaries.length-1],history=(current.history||[]).map(row=>({date:row.date,kcal:round(row.kcal),lower95:round(row.lower95),upper95:round(row.upper95)}));
+ return {...base,...shape(current),history,checkpoints:summaries.slice(0,-1).map(shape)};
+}
 function analyticsAllDates(profileData=analyticsCurrentProfileData()){
- const profileFoods=Array.isArray(profileData?.foods)?profileData.foods:[],profileWeights=Array.isArray(profileData?.weightEntries)?profileData.weightEntries:[],profileCycles=Array.isArray(profileData?.cycleEntries)?profileData.cycleEntries:[],profileWorkouts=Array.isArray(profileData?.workoutEntries)?profileData.workoutEntries:[];
+ const profileFoods=Array.isArray(profileData?.foods)?profileData.foods:[],profileWeights=Array.isArray(profileData?.weightEntries)?profileData.weightEntries.filter(entry=>entry?.isSynthetic!==true&&entry?.syntheticType!=="linear_interpolation"):[],profileCycles=Array.isArray(profileData?.cycleEntries)?profileData.cycleEntries:[],profileWorkouts=Array.isArray(profileData?.workoutEntries)?profileData.workoutEntries:[];
  return [...new Set([...profileFoods,...profileWeights,...profileCycles,...profileWorkouts].map(e=>e.date).filter(validIsoDate))].sort();
 }
 function subtractIsoMonths(iso,months){
@@ -7040,7 +7055,7 @@ function selectAnalyticsRangeChip(preset){
   if(analyticsCustomDatesEditing)requestAnimationFrame(()=>document.getElementById("analyticsStartDate")?.focus({preventScroll:true}));
   return;
  }
- analyticsChartRangeZoomStack.length=0;analyticsCustomDatesEditing=preset==="custom";
+ clearAnalyticsChartRangeHistory();analyticsCustomDatesEditing=preset==="custom";
  select.value=preset;handleAnalyticsRangePresetChange();
  if(preset==="custom")requestAnimationFrame(()=>document.getElementById("analyticsStartDate")?.focus({preventScroll:true}));
 }
@@ -7082,8 +7097,8 @@ function applyAnalyticsRangePreset(preset){
  }
  select.value=preset;start.value=range.start;end.value=range.end;setAnalyticsRangePresetVisibility();saveAnalyticsViewPreferences({rangePreset:preset,start:range.start,end:range.end});renderAnalyticsScreen();return true;
 }
-function handleAnalyticsRangePresetChange(){analyticsChartRangeZoomStack.length=0;const value=document.getElementById("analyticsRangePreset")?.value||"all";if(value==="custom")analyticsCustomDatesEditing=true;applyAnalyticsRangePreset(value)}
-function handleAnalyticsCustomDateChange(){analyticsChartRangeZoomStack.length=0;const select=document.getElementById("analyticsRangePreset"),start=document.getElementById("analyticsStartDate")?.value||"",end=document.getElementById("analyticsEndDate")?.value||"";if(select)select.value="custom";setAnalyticsRangePresetVisibility();if(validIsoDate(start)&&validIsoDate(end)&&start<=end)saveAnalyticsViewPreferences({rangePreset:"custom",start,end});else saveAnalyticsViewPreferences({rangePreset:"custom",start:"",end:""});renderAnalyticsScreen()}
+function handleAnalyticsRangePresetChange(){clearAnalyticsChartRangeHistory();const value=document.getElementById("analyticsRangePreset")?.value||"all";if(value==="custom")analyticsCustomDatesEditing=true;applyAnalyticsRangePreset(value)}
+function handleAnalyticsCustomDateChange(){clearAnalyticsChartRangeHistory();const select=document.getElementById("analyticsRangePreset"),start=document.getElementById("analyticsStartDate")?.value||"",end=document.getElementById("analyticsEndDate")?.value||"";if(select)select.value="custom";setAnalyticsRangePresetVisibility();if(validIsoDate(start)&&validIsoDate(end)&&start<=end)saveAnalyticsViewPreferences({rangePreset:"custom",start,end});else saveAnalyticsViewPreferences({rangePreset:"custom",start:"",end:""});renderAnalyticsScreen()}
 function isPinkProfileActive(){
  const profile=activeSharedProfile();
  return profile?profile.theme==="pink":document.body?.dataset.profileTheme==="pink";
@@ -7104,7 +7119,7 @@ function updateAnalyticsProfileUI(){
 function setAnalyticsTab(tab,options={}){
  const allowed=["overview","nutrition","training","weight",...(isPinkProfileActive()?["cycle"]:[])];
  const previousTab=analyticsActiveTab,next=allowed.includes(tab)?tab:"overview";analyticsActiveTab=next;
- if(next!==previousTab){hideAnalyticsChartTooltip();}
+ if(next!==previousTab){hideAnalyticsChartTooltip();}closeAnalyticsChangeTip();
  if(typeof applyAnalyticsSectionOrder==="function"){if(analyticsArrangingTab&&analyticsArrangingTab!==next)setAnalyticsSectionArranging(null);applyAnalyticsSectionOrder(next)}
  setWorkoutManagementView(next==="training"&&options.management===true);
  setWeightManagementView(next==="weight"&&options.management===true);
@@ -7144,9 +7159,31 @@ function analyticsSwipeToAdjacentTab(step){
 // Full-screen charts and the metric sheet add a history entry, so the browser or
 // Android back button (and a right swipe from the left edge) closes them.
 let analyticsOverlayHistoryDepth=0,analyticsOverlayIgnoredPops=0;
-function pushAnalyticsOverlayHistory(){try{if("scrollRestoration" in history)history.scrollRestoration="manual";history.pushState({...(history.state||{}),macrotrackAnalyticsOverlay:true},"");analyticsOverlayHistoryDepth++}catch{}}
-function popAnalyticsOverlayHistory(){if(analyticsOverlayHistoryDepth>0&&history.state?.macrotrackAnalyticsOverlay){analyticsOverlayHistoryDepth--;analyticsOverlayIgnoredPops++;try{history.back()}catch{analyticsOverlayIgnoredPops--}}}
-window.addEventListener("popstate",()=>{if(analyticsOverlayIgnoredPops>0){analyticsOverlayIgnoredPops--;return}if(analyticsOverlayHistoryDepth<=0)return;analyticsOverlayHistoryDepth--;if(analyticsExpandedChartOpen)closeExpandedAnalyticsChart({fromHistory:true});else if(analyticsMetricPickerOpen)closeAnalyticsMetricPicker({fromHistory:true})});
+let analyticsOverlayPendingBack=null;
+function pushAnalyticsOverlayHistory(){
+ try{if("scrollRestoration" in history)history.scrollRestoration="manual";
+  // Reopened before the previous close stepped back: reuse that entry instead of stacking another.
+  if(analyticsOverlayPendingBack&&history.state?.macrotrackAnalyticsOverlay){analyticsOverlayPendingBack.cancelled=true;analyticsOverlayPendingBack=null;analyticsOverlayIgnoredPops=Math.max(0,analyticsOverlayIgnoredPops-1);analyticsOverlayHistoryDepth++;return}
+  history.pushState({...(history.state||{}),macrotrackAnalyticsOverlay:true},"");analyticsOverlayHistoryDepth++}catch{}
+}
+// Closing with Done or the backdrop removes the overlay's entry with history.back(). That runs after
+// the closed screen has painted, so the entry left ahead of the current page (what an iOS right-edge
+// swipe returns to) holds a snapshot of the closed screen, not the full-screen chart.
+function popAnalyticsOverlayHistory(){
+ if(!(analyticsOverlayHistoryDepth>0&&history.state?.macrotrackAnalyticsOverlay))return;
+ analyticsOverlayHistoryDepth--;analyticsOverlayIgnoredPops++;
+ const pending={cancelled:false};analyticsOverlayPendingBack=pending;
+ const back=()=>{if(pending.cancelled)return;if(analyticsOverlayPendingBack===pending)analyticsOverlayPendingBack=null;try{history.back()}catch{analyticsOverlayIgnoredPops--}};
+ if(typeof requestAnimationFrame==="function")requestAnimationFrame(()=>requestAnimationFrame(back));else back();
+}
+// A forward navigation (iOS right-edge swipe) onto an overlay entry whose overlay is already closed
+// is undone at once. Otherwise the page would sit one step ahead and the next back swipe would do
+// nothing visible, so reaching Home took two swipes.
+function analyticsOverlayEntryIsStale(state){return !!state?.macrotrackAnalyticsOverlay&&analyticsOverlayHistoryDepth<=0&&!analyticsExpandedChartOpen&&!analyticsMetricPickerOpen}
+window.addEventListener("popstate",event=>{
+ if(analyticsOverlayIgnoredPops>0){analyticsOverlayIgnoredPops--;return}
+ if(analyticsOverlayEntryIsStale(event.state??history.state)){analyticsOverlayIgnoredPops++;try{history.back()}catch{analyticsOverlayIgnoredPops--}return}
+ if(analyticsOverlayHistoryDepth<=0)return;analyticsOverlayHistoryDepth--;if(analyticsExpandedChartOpen)closeExpandedAnalyticsChart({fromHistory:true});else if(analyticsMetricPickerOpen)closeAnalyticsMetricPicker({fromHistory:true})});
 (function installAnalyticsOverlayEdgeSwipe(){
  for(const id of ["analyticsChartExpandOverlay","analyticsMetricPickerSheet"]){
   const overlay=document.getElementById(id);if(!overlay)continue;let edge=null;
@@ -7177,7 +7214,7 @@ function openAnalyticsScreen(tab=null,options={}){
  setAnalyticsTab(destination,{remember:false,management:options.management===true});
 }
 function analyticsScreenBack(){if(analyticsActiveTab==="training"&&workoutManagerOpen){hideWorkoutManager();return}closeAnalyticsScreen()}
-function closeAnalyticsScreen(){hideAnalyticsChartTooltip();if(typeof setAnalyticsSectionArranging==="function")setAnalyticsSectionArranging(null);document.getElementById("analyticsScreen").classList.add("hidden");if(workoutManagerOpen)hideWorkoutManager() }
+function closeAnalyticsScreen(){hideAnalyticsChartTooltip();closeAnalyticsChangeTip();if(typeof setAnalyticsSectionArranging==="function")setAnalyticsSectionArranging(null);document.getElementById("analyticsScreen").classList.add("hidden");if(workoutManagerOpen)hideWorkoutManager() }
 function resetAnalyticsRange(){applyAnalyticsRangePreset("all")}
 function setAnalyticsWeightView(view){if(!["timeline","cycleDay","cyclePattern"].includes(view))return;if(!isPinkProfileActive()&&view!=="timeline")return;analyticsWeightView=view;renderAnalyticsScreen()}
 function refreshAnalyticsCycleEstimates(){refreshCycleEstimates();renderAnalyticsScreen()}
@@ -7197,8 +7234,8 @@ function analyticsDailyRows(start,end,profileData=analyticsCurrentProfileData())
   const sum=key=>hasFood?dayFoods.reduce((n,f)=>n+(Number(f[key])||0),0):null;
   const sodium=hasFood?dayFoods.reduce((n,f)=>n+(f.sodium!=null?(Number(f.sodium)||0):(Number(f.salt)||0)*400),0):null;
   const salt=hasFood?dayFoods.reduce((n,f)=>n+(f.salt!=null?(Number(f.salt)||0):(Number(f.sodium)||0)/400),0):null;
-  const w=profileWeights.find(x=>x.date===date&&!analyticsIsSyntheticWeightEntry(x)),c=profileCycles.find(x=>x.date===date);
-  return {date,hasFood,calories:sum("calories"),carbs:sum("carbs"),fat:sum("fat"),protein:sum("protein"),fiber:sum("fiber"),sugar:sum("sugar"),satFat:sum("satFat"),addedSugar:sum("addedSugar"),polyFat:sum("polyFat"),monoFat:sum("monoFat"),transFat:sum("transFat"),vitaminA:sum("vitaminA"),vitaminC:sum("vitaminC"),vitaminD:sum("vitaminD"),sugarAlcohols:sum("sugarAlcohols"),calcium:sum("calcium"),calciumMg:sum("calciumMg"),iron:sum("iron"),salt,sodium,cholesterol:sum("cholesterol"),potassium:sum("potassium"),weightKg:w?Number(w.kg):null,cycle:c||null};
+  const w=profileWeights.find(x=>x.date===date&&x.isSynthetic!==true&&x.syntheticType!=="linear_interpolation"),c=profileCycles.find(x=>x.date===date);
+  return {date,hasFood,calories:sum("calories"),carbs:sum("carbs"),fat:sum("fat"),protein:sum("protein"),fiber:sum("fiber"),sugar:sum("sugar"),satFat:sum("satFat"),addedSugar:sum("addedSugar"),polyFat:sum("polyFat"),monoFat:sum("monoFat"),transFat:sum("transFat"),vitaminA:sum("vitaminA"),vitaminC:sum("vitaminC"),calcium:sum("calcium"),iron:sum("iron"),salt,sodium,cholesterol:sum("cholesterol"),potassium:sum("potassium"),weightKg:w?Number(w.kg):null,cycle:c||null};
  });
 }
 function analyticsPreviousDateRange(start,end,preset=document.getElementById("analyticsRangePreset")?.value||"custom"){
@@ -7217,10 +7254,12 @@ function analyticsDateRangeMetrics(start,end,profileData=analyticsCurrentProfile
   const totals=foodByDate.get(date),calories=Number(food.calories),protein=Number(food.protein);
   totals.calories+=Number.isFinite(calories)?calories:0;totals.protein+=Number.isFinite(protein)?protein:0;
  }
- const foodDays=foodByDate.size,calorieTotal=[...foodByDate.values()].reduce((sum,row)=>sum+row.calories,0),proteinTotal=[...foodByDate.values()].reduce((sum,row)=>sum+row.protein,0);
- const rangedWeights=profileWeights.filter(entry=>!analyticsIsSyntheticWeightEntry(entry)&&validIsoDate(entry?.date)&&entry.date>=start&&entry.date<=end&&Number.isFinite(Number(entry.kg))).slice().sort((a,b)=>a.date.localeCompare(b.date)||String(a.updatedAt||"").localeCompare(String(b.updatedAt||"")));
+ // Averages (or medians, with the Median switch) per food-logged day; coverage is measured against
+ // calendar days whose food can count (today only once it is marked Complete).
+ const foodDays=foodByDate.size,dayTotals=[...foodByDate.values()],foodCalendarDays=analyticsFoodCalendarDays(start,end,profileData);
+ const rangedWeights=profileWeights.filter(entry=>entry?.isSynthetic!==true&&entry?.syntheticType!=="linear_interpolation"&&validIsoDate(entry?.date)&&entry.date>=start&&entry.date<=end&&Number.isFinite(Number(entry.kg))).slice().sort((a,b)=>a.date.localeCompare(b.date)||String(a.updatedAt||"").localeCompare(String(b.updatedAt||"")));
  const workoutDates=new Set(profileWorkouts.filter(entry=>validIsoDate(entry?.date)&&entry.date>=start&&entry.date<=end).map(entry=>entry.date));
- return {start,end,days,foodDays,coveragePct:days?foodDays/days*100:0,avgCalories:foodDays?calorieTotal/foodDays:null,avgProtein:foodDays?proteinTotal/foodDays:null,weightCount:rangedWeights.length,weightChangeKg:rangedWeights.length>=2?Number(rangedWeights[rangedWeights.length-1].kg)-Number(rangedWeights[0].kg):null,workouts:workoutDates.size};
+ return {start,end,days,foodDays,foodCalendarDays,coveragePct:foodCalendarDays?Math.min(100,foodDays/foodCalendarDays*100):0,avgCalories:analyticsCentre(dayTotals.map(row=>row.calories)),avgProtein:analyticsCentre(dayTotals.map(row=>row.protein)),weightCount:rangedWeights.length,weightChangeKg:rangedWeights.length>=2?Number(rangedWeights[rangedWeights.length-1].kg)-Number(rangedWeights[0].kg):null,workouts:workoutDates.size};
 }
 function analyticsFormatNumber(value,maximumFractionDigits=0){
  const number=Number(value);if(!Number.isFinite(number))return "—";
@@ -7239,9 +7278,9 @@ function analyticsFormatDateRange(start,end){
 }
 function analyticsOverviewComparisonRows(current,previous,unit){
  if(!current||!previous)return '<div class="text-sm muted py-3">Select a valid date range to compare date ranges.</div>';
- const priorCalories=previous.avgCalories===null?"—":`${analyticsFormatNumber(previous.avgCalories)} kcal`,priorProtein=previous.avgProtein===null?"—":`${analyticsFormatNumber(previous.avgProtein,1)} g`,priorCoverage=`${previous.foodDays}/${previous.days} days`,priorWeight=previous.weightChangeKg===null?"—":analyticsFormatSigned(kgToWeight(previous.weightChangeKg,unit),1,` ${weightUnitLabel(unit)}`),priorWorkouts=String(previous.workouts);
+ const priorCalories=previous.avgCalories===null?"—":`${analyticsFormatNumber(previous.avgCalories)} kcal`,priorProtein=previous.avgProtein===null?"—":`${analyticsFormatNumber(previous.avgProtein,1)} g`,priorCoverage=`${previous.foodDays}/${previous.foodCalendarDays} days`,priorWeight=previous.weightChangeKg===null?"—":analyticsFormatSigned(kgToWeight(previous.weightChangeKg,unit),1,` ${weightUnitLabel(unit)}`),priorWorkouts=String(previous.workouts);
  const calorieDelta=current.avgCalories===null||previous.avgCalories===null?"—":analyticsFormatSigned(current.avgCalories-previous.avgCalories,0," kcal"),proteinDelta=current.avgProtein===null||previous.avgProtein===null?"—":analyticsFormatSigned(current.avgProtein-previous.avgProtein,1," g"),coverageDelta=analyticsFormatSigned(current.foodDays-previous.foodDays,0," days")+` · ${analyticsFormatSigned(current.coveragePct-previous.coveragePct,0," pp")}`,weightDelta=current.weightChangeKg===null||previous.weightChangeKg===null?"—":analyticsFormatSigned(kgToWeight(current.weightChangeKg-previous.weightChangeKg,unit),1,` ${weightUnitLabel(unit)}`),workoutDelta=analyticsFormatSigned(current.workouts-previous.workouts,0," days");
- const rows=[["Average calories",priorCalories,calorieDelta],["Average protein",priorProtein,proteinDelta],["Food coverage",priorCoverage,coverageDelta],["Weight change",priorWeight,weightDelta],["Workout days",priorWorkouts,workoutDelta]];
+ const rows=[[`${analyticsCentreWord()} calories`,priorCalories,calorieDelta],[`${analyticsCentreWord()} protein`,priorProtein,proteinDelta],["Food coverage",priorCoverage,coverageDelta],["Weight change",priorWeight,weightDelta],["Workout days",priorWorkouts,workoutDelta]];
  return rows.map(([label,prior,difference])=>`<div class="analytics-overview-comparison-row" role="row"><span class="metric" role="rowheader">${label}</span><span class="previous" role="cell">${prior}</span><span class="difference" role="cell">${difference}</span></div>`).join("");
 }
 function openAnalyticsOverviewDestination(tab,management=false){
@@ -7254,10 +7293,10 @@ function analyticsBuildOverviewHighlights(current,previous){
  if(!current)return [];
  const items=[];
  if(current.foodDays>0){
-  const coverage=`${current.foodDays}/${current.days} days (${analyticsFormatNumber(current.coveragePct,1)}%)`;
+  const coverage=`${current.foodDays}/${current.foodCalendarDays} days (${analyticsFormatNumber(current.coveragePct,1)}%)`;
   let text=`Food was logged on ${coverage}.`;
   if(current.coveragePct<50)text+=" Nutrition averages describe logged days only.";
-  if(previous)text+=` Previous range: ${previous.foodDays}/${previous.days} days.`;
+  if(previous)text+=` Previous range: ${previous.foodDays}/${previous.foodCalendarDays} days.`;
   items.push({key:"nutrition",title:"Nutrition tracking",text,tab:"nutrition",action:"View Nutrition"});
  }else{
   items.push({key:"nutrition",title:"Nutrition tracking",text:"No food entries were recorded in this date range. Log food to establish nutrition averages.",tab:"nutrition",action:"View Nutrition"});
@@ -7282,9 +7321,9 @@ function renderAnalyticsOverviewHighlights(current,previous){
 }
 function analyticsOverviewGoalMeta(average,loggedDays,target,unit){
  if(!loggedDays)return "No food logs in this range";
- const goal=Number(target);if(!Number.isFinite(goal)||goal<=0||average===null||!Number.isFinite(Number(average)))return `Per food-logged day · ${loggedDays} days logged`;
+ const goal=Number(target);if(!Number.isFinite(goal)||goal<=0||average===null||!Number.isFinite(Number(average)))return `Per ${analyticsCompleteDaysOnly?"Complete":"food-logged"} day · ${loggedDays} days ${analyticsCompleteDaysOnly?"counted":"logged"}`;
  const percent=Number(average)/goal*100;
- return `Per logged day · ${loggedDays} days · ${analyticsFormatNumber(percent,1)}% of ${analyticsFormatNumber(goal)} ${unit} goal`;
+ return `Per ${analyticsCompleteDaysOnly?"Complete":"logged"} day · ${loggedDays} days · ${analyticsFormatNumber(percent,1)}% of ${analyticsFormatNumber(goal)} ${unit} goal`;
 }
 // ---- shared presentation helpers (display only; no estimator logic) ----
 const ANALYTICS_MACRO_COLORS=Object.freeze({carbs:"#fbbf24",fat:"#f472b6",protein:"#34d399",calories:"#818cf8",weight:"#60a5fa"});
@@ -7294,8 +7333,9 @@ function analyticsCompactNumber(value){const n=Number(value);if(!Number.isFinite
 function analyticsAggregateRows(rows,keys,start=rows[0]?.date,end=rows[rows.length-1]?.date){
  if(!rows.length||!validIsoDate(start)||!validIsoDate(end)||dayDifference(start,end)<=92)return {rows,bucket:"day"};
  const buckets=new Map();
- for(const row of rows){const index=Math.floor(dayDifference(start,row.date)/7),date=addIsoDays(start,index*7);let bucket=buckets.get(date);if(!bucket){bucket={date,sums:{},counts:{}};buckets.set(date,bucket)}for(const key of keys){const v=row[key];if(Number.isFinite(v)){bucket.sums[key]=(bucket.sums[key]||0)+v;bucket.counts[key]=(bucket.counts[key]||0)+1}}}
- return {rows:[...buckets.values()].sort((a,b)=>a.date.localeCompare(b.date)).map(bucket=>{const out={date:bucket.date};for(const key of keys)out[key]=bucket.counts[key]?bucket.sums[key]/bucket.counts[key]:null;return out}),bucket:"week"};
+ for(const row of rows){const index=Math.floor(dayDifference(start,row.date)/7),date=addIsoDays(start,index*7);let bucket=buckets.get(date);if(!bucket){bucket={date,values:{}};buckets.set(date,bucket)}for(const key of keys){const v=row[key];if(Number.isFinite(v))(bucket.values[key]||(bucket.values[key]=[])).push(v)}}
+ // Each week shows the mean of its observed days, or the median with the Median switch.
+ return {rows:[...buckets.values()].sort((a,b)=>a.date.localeCompare(b.date)).map(bucket=>{const out={date:bucket.date};for(const key of keys)out[key]=bucket.values[key]?.length?analyticsCentre(bucket.values[key]):null;return out}),bucket:"week"};
 }
 function analyticsSparklineMarkup(points,color="#60a5fa"){
  const valid=points.filter(p=>Number.isFinite(p.value));if(valid.length<2)return "";
@@ -7304,27 +7344,84 @@ function analyticsSparklineMarkup(points,color="#60a5fa"){
  return `<svg viewBox="0 0 100 20" preserveAspectRatio="none" focusable="false"><polyline points="${xy.join(" ")}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>`;
 }
 function analyticsChangeChipText(delta,digits,suffix){if(!Number.isFinite(delta))return "";const rounded=Number(delta.toFixed(digits));if(rounded===0)return `= no change`;return `${rounded>0?"▲":"▼"} ${analyticsFormatNumber(Math.abs(rounded),digits)}${suffix}`}
-function renderAnalyticsOverviewTrends(start,end,current,previous,profileData,unit){
+function renderAnalyticsOverviewTrends(start,end,current,previous,profileData,unit,previousRange=null){
  const rows=analyticsDailyRows(start,end,profileData),agg=analyticsAggregateRows(rows,["calories","protein","weightKg"],start,end).rows;
  const spark=(id,key,color,map=v=>v)=>{const host=document.getElementById(id);if(host)host.innerHTML=analyticsSparklineMarkup(agg.map(r=>({date:r.date,value:Number.isFinite(r[key])?map(r[key]):null})),color)};
  spark("analyticsOverviewCaloriesSpark","calories",ANALYTICS_MACRO_COLORS.calories);spark("analyticsOverviewProteinSpark","protein",ANALYTICS_MACRO_COLORS.protein);spark("analyticsOverviewWeightSpark","weightKg",ANALYTICS_MACRO_COLORS.weight,v=>kgToWeight(v,unit));
  for(const id of ["analyticsOverviewCoverageSpark","analyticsOverviewWorkoutsSpark"]){const host=document.getElementById(id);if(host)host.innerHTML=""}
- const chip=(id,delta,digits,suffix,label)=>{const node=document.getElementById(id);if(!node)return;const text=previous&&Number.isFinite(delta)?analyticsChangeChipText(delta,digits,suffix):"";node.textContent=text;node.classList.toggle("hidden",!text);if(text)node.setAttribute("aria-label",`${label} versus the previous date range: ${text.replace("▲","up").replace("▼","down")}`)};
- chip("analyticsOverviewCaloriesChange",current&&previous&&current.avgCalories!==null&&previous.avgCalories!==null?current.avgCalories-previous.avgCalories:NaN,0," kcal","Average calories");
- chip("analyticsOverviewProteinChange",current&&previous&&current.avgProtein!==null&&previous.avgProtein!==null?current.avgProtein-previous.avgProtein:NaN,1," g","Average protein");
- chip("analyticsOverviewCoverageChange",current&&previous?current.foodDays-previous.foodDays:NaN,0," days","Food-logging coverage");
- chip("analyticsOverviewWeightChange",current&&previous&&current.weightChangeKg!==null&&previous.weightChangeKg!==null?kgToWeight(current.weightChangeKg-previous.weightChangeKg,unit):NaN,1,` ${weightUnitLabel(unit)}`,"Weight change");
- chip("analyticsOverviewWorkoutsChange",current&&previous?current.workouts-previous.workouts:NaN,0," days","Workout days");
+ const openChip=analyticsChangeTipChip;
+ const days=previousRange?.days||dayDifference(start,end)+1,thenRange=previousRange?analyticsFormatDateRange(previousRange.start,previousRange.end):"the previous date range";
+ const chip=(id,delta,digits,suffix,label,nowText,thenText)=>{const node=document.getElementById(id);if(!node)return;const text=previous&&Number.isFinite(delta)?analyticsChangeChipText(delta,digits,suffix):"";
+  node.textContent=text;node.classList.toggle("hidden",!text);if(!text){delete node.dataset.changeExplain;return}
+  const spoken=text.replace("▲","up").replace("▼","down");node.insertAdjacentHTML("beforeend",'<i class="analytics-change-chip-i" aria-hidden="true">i</i>');
+  node.setAttribute("role","button");node.tabIndex=0;node.setAttribute("aria-haspopup","dialog");node.setAttribute("aria-expanded","false");
+  node.setAttribute("aria-label",`${label} versus the previous date range: ${spoken}. Show explanation`);
+  node.dataset.changeExplain=JSON.stringify({title:`${text} vs the previous ${days} days`,body:`${label}: ${nowText} in this date range, ${thenText} in ${thenRange}.`})};
+ const centre=analyticsCentreWord(),n=(v,d=0)=>analyticsFormatNumber(v,d),wu=weightUnitLabel(unit);
+ chip("analyticsOverviewCaloriesChange",current&&previous&&current.avgCalories!==null&&previous.avgCalories!==null?current.avgCalories-previous.avgCalories:NaN,0," kcal",`${centre} calories`,current&&current.avgCalories!==null?`${n(current.avgCalories)} kcal a day`:"",previous&&previous.avgCalories!==null?`${n(previous.avgCalories)} kcal`:"");
+ chip("analyticsOverviewProteinChange",current&&previous&&current.avgProtein!==null&&previous.avgProtein!==null?current.avgProtein-previous.avgProtein:NaN,1," g",`${centre} protein`,current&&current.avgProtein!==null?`${n(current.avgProtein,1)} g a day`:"",previous&&previous.avgProtein!==null?`${n(previous.avgProtein,1)} g`:"");
+ chip("analyticsOverviewCoverageChange",current&&previous?current.foodDays-previous.foodDays:NaN,0," days","Days with food logged",current?`${current.foodDays} days`:"",previous?`${previous.foodDays} days`:"");
+ chip("analyticsOverviewWeightChange",current&&previous&&current.weightChangeKg!==null&&previous.weightChangeKg!==null?kgToWeight(current.weightChangeKg-previous.weightChangeKg,unit):NaN,1,` ${wu}`,"Weight change",current&&current.weightChangeKg!==null?analyticsFormatSigned(kgToWeight(current.weightChangeKg,unit),1,` ${wu}`):"",previous&&previous.weightChangeKg!==null?analyticsFormatSigned(kgToWeight(previous.weightChangeKg,unit),1,` ${wu}`):"");
+ chip("analyticsOverviewWorkoutsChange",current&&previous?current.workouts-previous.workouts:NaN,0," days","Workout days",current?`${current.workouts}`:"",previous?`${previous.workouts}`:"");
+ // A background re-render keeps an open explanation open, with fresh numbers, unless its pill is gone.
+ if(openChip){if(openChip.dataset.changeExplain&&!openChip.classList.contains("hidden")&&openChip.offsetParent)openAnalyticsChangeTip(openChip);else closeAnalyticsChangeTip()}
 }
+// A tap on a change pill opens its explanation instead of switching tabs. While it is open, the next
+// tap anywhere outside only closes it, so a mis-tap cannot open another tab by accident.
+let analyticsChangeTipChip=null,analyticsChangeTipClosedAt=0;
+function analyticsChangeTipElement(){
+ let tip=document.getElementById("analyticsChangeTip");
+ if(!tip){tip=document.createElement("div");tip.id="analyticsChangeTip";tip.className="info-tip-popover analytics-change-tip";tip.setAttribute("role","dialog");tip.setAttribute("aria-live","polite");document.body.appendChild(tip)}
+ return tip;
+}
+function openAnalyticsChangeTip(chip){
+ let info=null;try{info=JSON.parse(chip?.dataset.changeExplain||"null")}catch{}if(!info)return false;
+ closeAnalyticsChangeTip();const tip=analyticsChangeTipElement();
+ tip.innerHTML=`<strong>${escapeHTML(info.title)}</strong><p>${escapeHTML(info.body)}</p>`;
+ tip.setAttribute("aria-label",info.title);tip.classList.add("is-open");tip.style.visibility="hidden";
+ const anchor=chip.getBoundingClientRect(),margin=10,width=Math.min(290,window.innerWidth-margin*2);tip.style.width=`${width}px`;tip.style.maxWidth=`${width}px`;
+ const height=tip.getBoundingClientRect().height,left=Math.max(margin,Math.min(window.innerWidth-width-margin,anchor.left+anchor.width/2-width/2));
+ let top=anchor.bottom+8;if(top+height>window.innerHeight-margin&&anchor.top-height-8>=margin)top=anchor.top-height-8;
+ tip.style.left=`${left}px`;tip.style.top=`${Math.max(margin,Math.min(window.innerHeight-height-margin,top))}px`;tip.style.visibility="visible";
+ chip.setAttribute("aria-expanded","true");analyticsChangeTipChip=chip;return true;
+}
+function closeAnalyticsChangeTip(){
+ const tip=document.getElementById("analyticsChangeTip"),wasOpen=!!tip?.classList.contains("is-open");
+ tip?.classList.remove("is-open");analyticsChangeTipChip?.setAttribute("aria-expanded","false");analyticsChangeTipChip=null;
+ if(wasOpen)analyticsChangeTipClosedAt=Date.now();return wasOpen;
+}
+(function installAnalyticsChangeTips(){
+ const chipFrom=target=>target?.closest?.("#analyticsOverviewTab .analytics-change-chip[data-change-explain]");
+ let swallow=0;
+ document.addEventListener("pointerdown",event=>{
+  const tip=document.getElementById("analyticsChangeTip");if(!tip?.classList.contains("is-open"))return;
+  if(tip.contains(event.target))return;const chip=chipFrom(event.target);if(chip&&chip===analyticsChangeTipChip)return;
+  closeAnalyticsChangeTip();swallow=Date.now()+900;analyticsOverviewSuppressClickUntil=Date.now()+600;
+ },true);
+ document.addEventListener("click",event=>{
+  if(Date.now()<swallow){swallow=0;event.preventDefault();event.stopPropagation();return}
+  const chip=chipFrom(event.target);if(!chip||analyticsOverviewEditing)return;
+  event.preventDefault();event.stopPropagation();
+  if(analyticsChangeTipChip===chip)closeAnalyticsChangeTip();else openAnalyticsChangeTip(chip);
+ },true);
+ document.addEventListener("keydown",event=>{
+  if(event.key==="Escape"&&closeAnalyticsChangeTip()){event.preventDefault();return}
+  const chip=chipFrom(event.target);if(!chip||(event.key!=="Enter"&&event.key!==" ")||analyticsOverviewEditing)return;
+  event.preventDefault();event.stopPropagation();if(analyticsChangeTipChip===chip)closeAnalyticsChangeTip();else openAnalyticsChangeTip(chip);
+ },true);
+ // Only a scroll that moves the pill closes it (not, say, the range-chip row sliding sideways).
+ document.addEventListener("scroll",event=>{const chip=analyticsChangeTipChip;if(!chip)return;const target=event.target;if(target===document||target===document.documentElement||target===document.body||target?.contains?.(chip))closeAnalyticsChangeTip()},true);
+ window.addEventListener("resize",closeAnalyticsChangeTip,{passive:true});
+})();
 function renderAnalyticsNutritionSummary(start,end,profileData,rangeInvalid){
  const host=document.getElementById("analyticsNutritionSummary"),meta=document.getElementById("analyticsNutritionSummaryMeta");if(!host)return;
  if(rangeInvalid||!validIsoDate(start)||!validIsoDate(end)||start>end){host.innerHTML='<p class="text-sm muted">Choose a valid date range.</p>';if(meta)meta.textContent="";return}
  const rows=analyticsDailyRows(start,end,profileData).filter(r=>r.hasFood);
  if(!rows.length){host.innerHTML='<p class="text-sm muted">No food logged in this range yet. Log meals on Home and your daily averages appear here.</p>';if(meta)meta.textContent="";return}
- const avg=key=>rows.reduce((n,r)=>n+(Number(r[key])||0),0)/rows.length;
+ const avg=key=>analyticsCentre(rows.map(r=>Number(r[key])||0));
  const items=[{key:"calories",label:"Calories",unit:"kcal",color:ANALYTICS_MACRO_COLORS.calories,goal:goals?.calories},{key:"protein",label:"Protein",unit:"g",color:ANALYTICS_MACRO_COLORS.protein,goal:goals?.protein},{key:"carbs",label:"Carbs",unit:"g",color:ANALYTICS_MACRO_COLORS.carbs,goal:goals?.carbs},{key:"fat",label:"Fat",unit:"g",color:ANALYTICS_MACRO_COLORS.fat,goal:goals?.fat}];
  host.innerHTML=items.map(item=>{const value=avg(item.key),goal=Number(item.goal),pct=goal>0?value/goal*100:null;return `<div class="analytics-summary-item" data-summary-key="${item.key}"><div class="label" style="color:${item.color}">${item.label}</div><div class="value">${analyticsFormatNumber(Math.round(value))} <span class="text-xs muted">${item.unit}</span></div><div class="meta">${pct===null?"No goal set":`${analyticsFormatNumber(Math.round(pct))}% of ${analyticsFormatNumber(goal)} ${item.unit} goal`}</div>${pct===null?"":`<div class="analytics-summary-bar" aria-hidden="true"><span style="width:${Math.min(100,pct).toFixed(1)}%;background:${item.color}"></span></div>`}</div>`}).join("");
- if(meta)meta.textContent=`Per logged day · ${rows.length} day${rows.length===1?"":"s"}`;
+ if(meta)meta.textContent=`${analyticsCentreWord()} per ${analyticsCompleteDaysOnly?"Complete":"logged"} day · ${rows.length} day${rows.length===1?"":"s"}`;
 }
 // History lists show the latest five rows with a "See all" toggle placed after the list.
 const analyticsHistoryExpanded=new Set();
@@ -7346,7 +7443,7 @@ function applyAnalyticsHistoryLimit(host){
 // cards appear only on a cycle-tracking profile. All values are descriptive.
 const ANALYTICS_OVERVIEW_CARDS_KEY="macrotrack_device_analytics_overview_cards_v1";
 const ANALYTICS_OVERVIEW_CARD_DEFS=Object.freeze([
- {key:"calories",name:"Average calories"},{key:"protein",name:"Average protein"},{key:"weight",name:"Weight change"},
+ {key:"calories",name:"Average calories"},{key:"completeDayIntake",name:"Complete-day intake"},{key:"protein",name:"Average protein"},{key:"weight",name:"Weight change"},
  {key:"steps",name:"Steps & sleep",activity:true},{key:"coverage",name:"Food-logging coverage"},{key:"workouts",name:"Workout days"},
  {key:"nearGoal",name:"Near calorie goal"},{key:"carbs",name:"Average carbs"},{key:"fat",name:"Average fat"},
  {key:"weightRate",name:"Weekly weight rate"},{key:"proteinPerWeight",name:"Protein per body weight"},{key:"streak",name:"Logging streak"},
@@ -7434,22 +7531,65 @@ function analyticsOverviewGridKeydown(event){
  document.addEventListener("touchmove",event=>{if(drag?.active&&event.cancelable)event.preventDefault()},{passive:false,capture:true});
  document.addEventListener("contextmenu",event=>{if(analyticsOverviewEditing&&event.target.closest?.("#analyticsOverviewTab .analytics-overview-slot"))event.preventDefault()},true);
 })();
-// Overview cards show averages or medians per food-logged day; a device-only display preference.
+// Analytics view switches (device-only display preferences, shown under the date range pills):
+// Median shows medians instead of averages everywhere in Analytics; Complete days only limits food
+// data to days marked Complete. Today's food is left out until today is marked Complete, so a
+// half-logged morning never drags averages, charts or patterns down. The maintenance estimator keeps its own day rules.
 const ANALYTICS_OVERVIEW_MEDIAN_KEY="macrotrack_device_analytics_overview_median_v1";
-let analyticsOverviewUseMedian=(()=>{try{return macroTrackIsolatedStorage.getItem(ANALYTICS_OVERVIEW_MEDIAN_KEY)==="1"}catch{return false}})();
-function analyticsOverviewCentre(values){const v=values.map(Number).filter(Number.isFinite);return v.length?(analyticsOverviewUseMedian?medianValue(v):v.reduce((t,x)=>t+x,0)/v.length):null}
-function syncAnalyticsOverviewMedianLabels(){
- const word=analyticsOverviewUseMedian?"Median":"Average";
- document.getElementById("analyticsOverviewMedianToggle")?.setAttribute("aria-checked",String(analyticsOverviewUseMedian));
+const ANALYTICS_COMPLETE_DAYS_KEY="macrotrack_device_analytics_complete_days_v1";
+let analyticsUseMedian=(()=>{try{return macroTrackIsolatedStorage.getItem(ANALYTICS_OVERVIEW_MEDIAN_KEY)==="1"}catch{return false}})();
+let analyticsCompleteDaysOnly=(()=>{try{return macroTrackIsolatedStorage.getItem(ANALYTICS_COMPLETE_DAYS_KEY)==="1"}catch{return false}})();
+function analyticsCentre(values){const v=(Array.isArray(values)?values:[]).map(Number).filter(Number.isFinite);return v.length?(analyticsUseMedian?medianValue(v):v.reduce((t,x)=>t+x,0)/v.length):null}
+function analyticsCentreWord(capital=true){const word=analyticsUseMedian?"median":"average";return capital?word[0].toUpperCase()+word.slice(1):word}
+function analyticsCompletenessByDate(profileData){
+ const latest=maintenanceLatestEvents(Array.isArray(profileData?.loggingQualityEvents)?profileData.loggingQualityEvents:[]),out=new Map();
+ for(const [key,event] of latest)if(key.startsWith("completeness:"))out.set(event.date,event.status);
+ return out;
+}
+// Whether a day's food counts in Analytics. Today (and any later date) counts only once it is marked
+// Complete; with Complete days only, every day must be marked Complete.
+function analyticsFoodDayIncluded(date,status,todayDate=today(),completeOnly=analyticsCompleteDaysOnly){
+ if(!validIsoDate(date))return false;
+ if(status==="complete")return true;
+ return !completeOnly&&date<todayDate;
+}
+// The analytics copy of a profile: the same records, with food only on included days. The raw
+// profile still goes to the maintenance estimator and to the Complete-day intake card, which apply their own rules.
+function analyticsViewProfileData(profileData=analyticsCurrentProfileData()){
+ const source=profileData&&typeof profileData==="object"?profileData:{},foodsIn=Array.isArray(source.foods)?source.foods:[];
+ const status=analyticsCompletenessByDate(source),todayDate=today(),keep=new Map(),pendingToday=new Set();
+ const foodsOut=foodsIn.filter(food=>{const date=food?.date;if(!keep.has(date)){const ok=analyticsFoodDayIncluded(date,status.get(date),todayDate);keep.set(date,ok);if(!ok&&validIsoDate(date)&&date>=todayDate)pendingToday.add(date)}return keep.get(date)});
+ return {...source,foods:foodsOut,analyticsView:{raw:source,completeOnly:analyticsCompleteDaysOnly,median:analyticsUseMedian,todayLeftOut:pendingToday.has(todayDate),completeness:status}};
+}
+// Calendar days in a range that food coverage is measured against: today is not over, so it is
+// counted only once its food counts.
+function analyticsFoodCalendarDays(start,end,profileData){
+ if(!validIsoDate(start)||!validIsoDate(end)||start>end)return 0;
+ const todayDate=today(),status=profileData?.analyticsView?.completeness||analyticsCompletenessByDate(profileData);
+ const lastPast=end<todayDate?end:addIsoDays(todayDate,-1);let days=start<=lastPast?dayDifference(start,lastPast)+1:0;
+ for(let date=start>todayDate?start:todayDate;date<=end;date=addIsoDays(date,1))if(status.get(date)==="complete")days++;
+ return days;
+}
+function syncAnalyticsViewSwitches(){
+ const word=analyticsCentreWord();
+ document.getElementById("analyticsMedianToggle")?.setAttribute("aria-checked",String(analyticsUseMedian));
+ document.getElementById("analyticsCompleteDaysToggle")?.setAttribute("aria-checked",String(analyticsCompleteDaysOnly));
+ const unit=document.getElementById("weightChartUnit")?.value==="kg"?"kg":"lb";
+ document.getElementById("analyticsUnitToggle")?.setAttribute("aria-checked",String(unit==="lb"));
  for(const [name,noun] of [["Calories","calories"],["Protein","protein"],["Carbs","carbs"],["Fat","fat"]]){
   const card=document.getElementById(`analyticsOverview${name}Card`),label=card?.querySelector(".label");
   if(label)label.textContent=`${word} ${noun}`;
   if(card)card.setAttribute("aria-label",card.getAttribute("aria-label").replace(/\b(average|median)\b/,word.toLowerCase()));
  }
 }
-function setAnalyticsOverviewMedian(on){
- analyticsOverviewUseMedian=!!on;
+function setAnalyticsMedian(on){
+ analyticsUseMedian=!!on;
  try{macroTrackIsolatedStorage.setItem(ANALYTICS_OVERVIEW_MEDIAN_KEY,on?"1":"0")}catch{}
+ renderAnalyticsScreen();
+}
+function setAnalyticsCompleteDaysOnly(on){
+ analyticsCompleteDaysOnly=!!on;
+ try{macroTrackIsolatedStorage.setItem(ANALYTICS_COMPLETE_DAYS_KEY,on?"1":"0")}catch{}
  renderAnalyticsScreen();
 }
 function analyticsOverviewSetCard(name,value,meta,sparkMarkup=""){
@@ -7460,14 +7600,37 @@ function analyticsLeastSquaresSlope(points){
  const n=points.length;if(n<2)return null;const mx=points.reduce((t,p)=>t+p.x,0)/n,my=points.reduce((t,p)=>t+p.y,0)/n,sxx=points.reduce((t,p)=>t+(p.x-mx)**2,0);
  return sxx>0?points.reduce((t,p)=>t+(p.x-mx)*(p.y-my),0)/sxx:null;
 }
+function analyticsCompleteDayIntakeSummary(profileData,start,end){
+ const calendarDays=validIsoDate(start)&&validIsoDate(end)&&start<=end?dayDifference(start,end)+1:0;
+ if(!calendarDays)return {available:false,meanKcalPerDay:null,medianKcalPerDay:null,eligibleDays:0,completeDays:0,excludedDays:0,integrityBlockedDays:0,calendarDays:0,globalIntegrity:{total:0}};
+ const source=profileData&&typeof profileData==="object"?profileData:{},sourceFoods=Array.isArray(source.foods)?source.foods:[],events=Array.isArray(source.loggingQualityEvents)?source.loggingQualityEvents:[],eventsByDate=maintenanceLatestEvents(events),globalIntegrity=getLoggingGlobalIntegrityIssues(sourceFoods);
+ let completeDays=0,excludedDays=0,integrityBlockedDays=0;const eligible=[];
+ for(let offset=0;offset<calendarDays;offset++){
+  const date=addIsoDays(start,offset),day=maintenanceDayDecision(date,sourceFoods,eventsByDate,globalIntegrity);
+  if(day.status!=="complete")continue;
+  completeDays++;
+  if(day.decision==="exclude"){excludedDays++;continue}
+  if(getLoggingEntryIntegrityFlags(date,sourceFoods).length){integrityBlockedDays++;continue}
+  const total=loggingQualityDayTotal(date,sourceFoods);
+  if(total===null){integrityBlockedDays++;continue}
+  eligible.push({date,kcal:total});
+ }
+ const available=globalIntegrity.total===0&&eligible.length>0;
+ return {available,meanKcalPerDay:available?eligible.reduce((sum,item)=>sum+item.kcal,0)/eligible.length:null,medianKcalPerDay:available?medianValue(eligible.map(item=>item.kcal)):null,eligibleDays:eligible.length,completeDays,excludedDays,integrityBlockedDays,calendarDays,coveragePct:eligible.length/calendarDays*100,globalIntegrity};
+}
 function renderAnalyticsOverviewOptionalCards(start,end,profileData=analyticsCurrentProfileData(),current=null,unit="lb"){
- const valid=validIsoDate(start)&&validIsoDate(end)&&start<=end,names=["Steps","NearGoal","Carbs","Fat","WeightRate","ProteinPerWeight","Streak","Aerobic","CycleDay","NextPeriod","CycleLength","TopSymptom"];
+ const valid=validIsoDate(start)&&validIsoDate(end)&&start<=end,names=["CompleteDayIntake","Steps","NearGoal","Carbs","Fat","WeightRate","ProteinPerWeight","Streak","Aerobic","CycleDay","NextPeriod","CycleLength","TopSymptom"];
  if(!valid){names.forEach(name=>analyticsOverviewSetCard(name,"—","Choose a valid date range"));applyAnalyticsOverviewLayout();return}
  const rows=analyticsDailyRows(start,end,profileData),foodRows=rows.filter(row=>row.hasFood),plural=(n,word)=>`${n} ${word}${n===1?"":"s"}`;
+ // Descriptive arithmetic mean on explicitly Complete, eligible diary days only.
+ const completeIntake=analyticsCompleteDayIntakeSummary(profileData?.analyticsView?.raw||profileData,start,end),completeIntakeShown=analyticsUseMedian?completeIntake.medianKcalPerDay:completeIntake.meanKcalPerDay;
+ const completeIntakeMeta=completeIntake.globalIntegrity.total? `Profile-wide diary integrity issue · ${completeIntake.eligibleDays}/${completeIntake.calendarDays} eligible calendar days`:
+  `${completeIntake.eligibleDays}/${completeIntake.calendarDays} eligible calendar days · Complete only`;
+ analyticsOverviewSetCard("CompleteDayIntake",completeIntake.available?`${analyticsFormatNumber(Math.round(completeIntakeShown))} kcal`:"—",completeIntakeMeta);
  // Steps & sleep and aerobic minutes (activity tracking).
  if(typeof activityTrackingEnabled==="function"&&activityTrackingEnabled()){
   const a=activitySummaryForRange(start,end),parts=[],what=[];
-  if(a.stepsMean!==null){parts.push(analyticsCompactNumber(a.stepsMean));what.push("steps a day")}if(a.sleepMean!==null){parts.push(`${a.sleepMean.toFixed(1)} h`);what.push("sleep a night")}
+  if(a.stepsCentre!==null){parts.push(analyticsCompactNumber(a.stepsCentre));what.push("steps a day")}if(a.sleepCentre!==null){parts.push(`${a.sleepCentre.toFixed(1)} h`);what.push("sleep a night")}
   analyticsOverviewSetCard("Steps",parts.length?parts.join(" · "):"—",what.length?`${what.join(" · ").replace(/^./,c=>c.toUpperCase())} · ${Math.max(a.steps.length,a.sleep.length)}/${a.days} days logged`:"Log them from Quick Log",a.steps.length>=2?analyticsSparklineMarkup(a.steps,"#38bdf8"):"");
   analyticsOverviewSetCard("Aerobic",a.moderateEqPerWeek===null?"—":`${fmtWhole(a.moderateEqPerWeek)} min/wk`,a.moderateEqPerWeek===null?"Needs a date range of 7+ days":a.cardioDays?`WHO-weighted · aim for 150–300 · ${plural(a.cardioDays,"cardio day")}`:"No cardio logged in this range");
  }
@@ -7479,8 +7642,8 @@ function renderAnalyticsOverviewOptionalCards(start,end,profileData=analyticsCur
  // Average carbs and fat, against their goals when set.
  for(const [name,key] of [["Carbs","carbs"],["Fat","fat"]]){
   if(!foodRows.length){analyticsOverviewSetCard(name,"—","No food logs in this range");continue}
-  const avg=analyticsOverviewCentre(foodRows.map(row=>Number(row[key])||0)),target=Number(goals?.[key]);
-  analyticsOverviewSetCard(name,`${analyticsFormatNumber(Math.round(avg))} g`,target>0?`Per logged day · ${analyticsFormatNumber(Math.round(avg/target*100))}% of ${analyticsFormatNumber(target)} g goal`:`Per logged day · ${plural(foodRows.length,"day")}`,analyticsSparklineMarkup(analyticsAggregateRows(rows,[key],start,end).rows.map(row=>({date:row.date,value:Number.isFinite(row[key])?row[key]:null})),ANALYTICS_MACRO_COLORS[key]));
+  const avg=analyticsCentre(foodRows.map(row=>Number(row[key])||0)),target=Number(goals?.[key]);
+  analyticsOverviewSetCard(name,`${analyticsFormatNumber(Math.round(avg))} g`,target>0?`Per ${analyticsCompleteDaysOnly?"Complete":"logged"} day · ${analyticsFormatNumber(Math.round(avg/target*100))}% of ${analyticsFormatNumber(target)} g goal`:`Per ${analyticsCompleteDaysOnly?"Complete":"logged"} day · ${plural(foodRows.length,"day")}`,analyticsSparklineMarkup(analyticsAggregateRows(rows,[key],start,end).rows.map(row=>({date:row.date,value:Number.isFinite(row[key])?row[key]:null})),ANALYTICS_MACRO_COLORS[key]));
  }
  // Weekly weight rate: least-squares slope across the range's weigh-ins.
  const weighIns=rows.filter(row=>Number.isFinite(row.weightKg));
@@ -7490,10 +7653,10 @@ function renderAnalyticsOverviewOptionalCards(start,end,profileData=analyticsCur
   analyticsOverviewSetCard("WeightRate",slope===null?"—":analyticsFormatSigned(slope*7,2,` ${weightUnitLabel(unit)}/wk`),`Trend across ${weighIns.length} weigh-ins`)}
  // Protein per body weight (g per lb or kg, following the weight unit).
  let refKg=weighIns.length?weighIns.reduce((t,row)=>t+row.weightKg,0)/weighIns.length:null;
- if(refKg===null){const before=(Array.isArray(profileData?.weightEntries)?profileData.weightEntries:[]).filter(e=>!analyticsIsSyntheticWeightEntry(e)&&validIsoDate(e?.date)&&e.date<=end&&Number(e.kg)>0).sort((a,b)=>a.date.localeCompare(b.date)).pop();refKg=before?Number(before.kg):null}
+ if(refKg===null){const before=(Array.isArray(profileData?.weightEntries)?profileData.weightEntries:[]).filter(e=>e?.isSynthetic!==true&&e?.syntheticType!=="linear_interpolation"&&validIsoDate(e?.date)&&e.date<=end&&Number(e.kg)>0).sort((a,b)=>a.date.localeCompare(b.date)).pop();refKg=before?Number(before.kg):null}
  const avgProtein=current?.overviewProtein??current?.avgProtein??null;
  if(avgProtein===null||!refKg)analyticsOverviewSetCard("ProteinPerWeight","—",avgProtein===null?"No food logs in this range":"Needs a weigh-in");
- else{const per=avgProtein/kgToWeight(refKg,unit);analyticsOverviewSetCard("ProteinPerWeight",`${per.toFixed(unit==="lb"?2:1)} g/${weightUnitLabel(unit)}`,`${analyticsOverviewUseMedian?"Median":"Average"} protein ÷ ${weighIns.length?"average":"latest"} weigh-in`)}
+ else{const per=avgProtein/kgToWeight(refKg,unit);analyticsOverviewSetCard("ProteinPerWeight",`${per.toFixed(unit==="lb"?2:1)} g/${weightUnitLabel(unit)}`,`${analyticsCentreWord()} protein ÷ ${weighIns.length?"average":"latest"} weigh-in`)}
  // Logging streak: food-logged days in a row up to the range end (today may still be in progress).
  const foodDates=new Set((Array.isArray(profileData?.foods)?profileData.foods:[]).map(food=>food?.date));
  let anchor=end>today()?today():end,streak=0;if(anchor===today()&&!foodDates.has(anchor))anchor=addIsoDays(anchor,-1);
@@ -7518,17 +7681,15 @@ function renderAnalyticsOverview(start,end,profileData=analyticsCurrentProfileDa
  if(rangeInvalid||!validIsoDate(start)||!validIsoDate(end)||start>end){put("current","Invalid date range");put("previous","—");for(const key of ["calories","protein","coverage","weight","workouts"])put(key,"—");put("caloriesMeta","Choose a valid date range");put("proteinMeta","Choose a valid date range");put("coverageMeta","Choose a valid date range");put("weightMeta","Choose a valid date range");put("workoutsMeta","Choose a valid date range");renderAnalyticsOverviewOptionalCards("","");if(comparison)comparison.innerHTML='<div class="text-sm muted py-3">Choose a start date before the end date.</div>';const highlights=document.getElementById("analyticsOverviewHighlights");if(highlights)highlights.innerHTML='<div class="text-sm muted py-2">Choose a valid date range to view highlights.</div>';return;}
  const preset=document.getElementById("analyticsRangePreset")?.value||"all",current=analyticsDateRangeMetrics(start,end,profileData),previousRange=analyticsPreviousDateRange(start,end,preset),previous=previousRange?analyticsDateRangeMetrics(previousRange.start,previousRange.end,profileData):null;
  put("current",analyticsFormatDateRange(start,end));put("previous",previousRange?`Previous ${previousRange.days} days · ${analyticsFormatDateRange(previousRange.start,previousRange.end)}`:preset==="all"?"Not available for All data":"No earlier date range");
- syncAnalyticsOverviewMedianLabels();
- const foodRows=analyticsOverviewUseMedian?analyticsDailyRows(start,end,profileData).filter(row=>row.hasFood):null;
- const shown=foodRows?{...current,overviewCalories:analyticsOverviewCentre(foodRows.map(row=>Number(row.calories)||0)),overviewProtein:analyticsOverviewCentre(foodRows.map(row=>Number(row.protein)||0))}:current;
- const shownCalories=shown.overviewCalories??current.avgCalories,shownProtein=shown.overviewProtein??current.avgProtein;
+ syncAnalyticsViewSwitches();
+ const shown=current,shownCalories=current.avgCalories,shownProtein=current.avgProtein;
  put("calories",shownCalories===null?"—":`${analyticsFormatNumber(shownCalories)} kcal`);put("caloriesMeta",analyticsOverviewGoalMeta(shownCalories,current.foodDays,goals?.calories,"kcal"));
  put("protein",shownProtein===null?"—":`${analyticsFormatNumber(shownProtein,1)} g`);put("proteinMeta",analyticsOverviewGoalMeta(shownProtein,current.foodDays,goals?.protein,"g"));
- put("coverage",`${current.foodDays}/${current.days} days`);put("coverageMeta",`${analyticsFormatNumber(current.coveragePct)}% of calendar days`);
+ put("coverage",`${current.foodDays}/${current.foodCalendarDays} days`);put("coverageMeta",`${analyticsFormatNumber(current.coveragePct)}% of calendar days`);
  put("weight",current.weightChangeKg===null?"—":analyticsFormatSigned(kgToWeight(current.weightChangeKg,unit),1,` ${weightUnitLabel(unit)}`));put("weightMeta",current.weightCount?`${current.weightCount} measurement${current.weightCount===1?"":"s"} in range`:"No weight measurements in this range");
  put("workouts",analyticsFormatNumber(current.workouts));put("workoutsMeta",`${current.workouts===1?"workout day":"workout days"} in range`);
  renderAnalyticsOverviewOptionalCards(start,end,profileData,shown,unit);
- renderAnalyticsOverviewHighlights(current,previous);renderAnalyticsOverviewTrends(start,end,current,previous,profileData,unit);
+ renderAnalyticsOverviewHighlights(current,previous);renderAnalyticsOverviewTrends(start,end,current,previous,profileData,unit,previousRange);
  if(comparison){comparison.innerHTML=previous?analyticsOverviewComparisonRows(current,previous,unit):preset==="all"?'<div class="text-sm muted py-3">Date-range comparisons are unavailable when All data is selected.</div>':'<div class="text-sm muted py-3">No earlier date range is available for comparison.</div>';}
 }
 
@@ -7582,7 +7743,7 @@ function analyticsTopFoodSources(nutrientKey,start,end,profileData=analyticsCurr
 const ANALYTICS_FOOD_SOURCE_LIMIT_KEY="macrotrack_device_food_source_limit_v1";
 function analyticsFoodSourceLimit(){try{const v=macroTrackIsolatedStorage.getItem(ANALYTICS_FOOD_SOURCE_LIMIT_KEY);return ["5","10","20","all"].includes(v)?v:"5"}catch{return "5"}}
 function setAnalyticsFoodSourceLimit(value){if(!["5","10","20","all"].includes(String(value)))return;try{macroTrackIsolatedStorage.setItem(ANALYTICS_FOOD_SOURCE_LIMIT_KEY,String(value))}catch{}renderAnalyticsFoodSources()}
-function renderAnalyticsFoodSources(start=document.getElementById("analyticsStartDate")?.value||"",end=document.getElementById("analyticsEndDate")?.value||"",profileData=analyticsCurrentProfileData(),rangeInvalid=false){
+function renderAnalyticsFoodSources(start=document.getElementById("analyticsStartDate")?.value||"",end=document.getElementById("analyticsEndDate")?.value||"",profileData=analyticsViewProfileData(),rangeInvalid=false){
  const host=document.getElementById("analyticsFoodSources"),count=document.getElementById("analyticsFoodSourceCount"),select=document.getElementById("analyticsFoodSourceNutrient");if(!host||!select)return;
  const limitSelect=document.getElementById("analyticsFoodSourceLimit"),limit=analyticsFoodSourceLimit();if(limitSelect&&limitSelect.value!==limit)limitSelect.value=limit;
  const nutrient=ANALYTICS_FOOD_SOURCE_NUTRIENTS.find(item=>item.key===select.value)||ANALYTICS_FOOD_SOURCE_NUTRIENTS.find(item=>item.key==="protein");
@@ -7605,7 +7766,7 @@ function renderAnalyticsMetricPickerStatus(){
 }
 
 function analyticsWeightRangeSummary(entries,start,end,unit="lb"){
- const ranged=(Array.isArray(entries)?entries:[]).filter(entry=>!analyticsIsSyntheticWeightEntry(entry)&&validIsoDate(entry?.date)&&(!start||entry.date>=start)&&(!end||entry.date<=end)&&entry.kg!==null&&entry.kg!==undefined&&entry.kg!==""&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0).slice().sort((a,b)=>a.date.localeCompare(b.date)||String(a.updatedAt||"").localeCompare(String(b.updatedAt||"")));
+ const ranged=(Array.isArray(entries)?entries:[]).filter(entry=>entry?.isSynthetic!==true&&entry?.syntheticType!=="linear_interpolation"&&validIsoDate(entry?.date)&&(!start||entry.date>=start)&&(!end||entry.date<=end)&&entry.kg!==null&&entry.kg!==undefined&&entry.kg!==""&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0).slice().sort((a,b)=>a.date.localeCompare(b.date)||String(a.updatedAt||"").localeCompare(String(b.updatedAt||"")));
  if(!ranged.length)return {count:0,latest:null,change:null,first:null};
  const first=ranged[0],latest=ranged[ranged.length-1],change=ranged.length>=2?kgToWeight(Number(latest.kg)-Number(first.kg),unit):null;
  return {count:ranged.length,latest:{date:latest.date,value:kgToWeight(Number(latest.kg),unit)},first:{date:first.date,value:kgToWeight(Number(first.kg),unit)},change};
@@ -7620,15 +7781,14 @@ function renderAnalyticsWeightSummary(start,end,profileData=analyticsCurrentProf
  host.innerHTML=`<div class="tracking-stat"><div class="label">Measurements</div><div class="value" data-analytics-value-key="weight-measurements">${summary.count}</div></div><div class="tracking-stat"><div class="label">Latest</div><div class="value" data-analytics-value-key="weight-latest">${latest}</div><div class="text-xs muted">${summary.latest?formatShortDate(summary.latest.date):"No measurement"}</div></div><div class="tracking-stat"><div class="label">Change</div><div class="value" data-analytics-value-key="weight-change">${change}</div><div class="text-xs muted">${changeMeta}</div></div>`;
 }
 function analyticsWeightMovingAveragePoints(entries,unit="lb",windowSize=7){
- const size=Math.max(2,Math.floor(Number(windowSize)||7)),sorted=(Array.isArray(entries)?entries:[]).filter(entry=>!analyticsIsSyntheticWeightEntry(entry)&&validIsoDate(entry?.date)&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0).slice().sort((a,b)=>a.date.localeCompare(b.date));
- const points=[];for(let i=size-1;i<sorted.length;i++){const window=sorted.slice(i-size+1,i+1),meanKg=window.reduce((sum,entry)=>sum+Number(entry.kg),0)/size;points.push({date:sorted[i].date,value:kgToWeight(meanKg,unit),measurements:size})}
+ const size=Math.max(2,Math.floor(Number(windowSize)||7)),sorted=(Array.isArray(entries)?entries:[]).filter(entry=>entry?.isSynthetic!==true&&entry?.syntheticType!=="linear_interpolation"&&validIsoDate(entry?.date)&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0).slice().sort((a,b)=>a.date.localeCompare(b.date));
+ const points=[];for(let i=size-1;i<sorted.length;i++){const window=sorted.slice(i-size+1,i+1),meanKg=analyticsCentre(window.map(entry=>Number(entry.kg)));points.push({date:sorted[i].date,value:kgToWeight(meanKg,unit),measurements:size})}
  return points;
 }
-function analyticsIsSyntheticWeightEntry(entry){return entry?.isSynthetic===true||entry?.syntheticType==="linear_interpolation"}
-function analyticsUniqueWeightMeasurements(entries,options={}){
- const includeSynthetic=options?.includeSynthetic===true,byDate=new Map();
+function analyticsUniqueWeightMeasurements(entries){
+ const byDate=new Map();
  for(const entry of Array.isArray(entries)?entries:[]){
-  if(!includeSynthetic&&analyticsIsSyntheticWeightEntry(entry))continue;
+  if(entry?.isSynthetic===true||entry?.syntheticType==="linear_interpolation")continue;
   if(!validIsoDate(entry?.date)||!Number.isFinite(Number(entry.kg))||Number(entry.kg)<=0)continue;
   if(!byDate.has(entry.date))byDate.set(entry.date,[]);
   byDate.get(entry.date).push(Number(entry.kg));
@@ -7645,7 +7805,7 @@ function analyticsSplitWeightSeries(points,maxGapDays=14){
  return segments;
 }
 function analyticsTheilSenFitAtDate(entries,targetDate){
- const observations=(Array.isArray(entries)?entries:[]).filter(entry=>validIsoDate(entry?.date)&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0);
+ const observations=(Array.isArray(entries)?entries:[]).filter(entry=>entry?.isSynthetic!==true&&entry?.syntheticType!=="linear_interpolation"&&validIsoDate(entry?.date)&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0);
  if(observations.length<2||!validIsoDate(targetDate))return null;
  const points=observations.map(entry=>({x:dayDifference(targetDate,entry.date),y:Number(entry.kg)}));
  const slopes=[];
@@ -7714,10 +7874,10 @@ function analyticsCyclePatternHoldout(cycles){
 }
 function analyticsCycleRangeSummary(start,end,profileData=analyticsCurrentProfileData()){
  const validRange=validIsoDate(start)&&validIsoDate(end)&&start<=end,intervals=validRange?analyticsCompletedCycleIntervals(profileData).filter(item=>item.cycleLength>=15&&item.cycleLength<=60&&item.nextStart>=start&&item.nextStart<=end):[];
- const lengths=intervals.map(item=>item.cycleLength),average=lengths.length?lengths.reduce((sum,value)=>sum+value,0)/lengths.length:null,min=lengths.length?Math.min(...lengths):null,max=lengths.length?Math.max(...lengths):null,sd=lengths.length>1?Math.sqrt(lengths.reduce((sum,value)=>sum+(value-average)**2,0)/(lengths.length-1)):null;
+ const lengths=intervals.map(item=>item.cycleLength),mean=lengths.length?lengths.reduce((sum,value)=>sum+value,0)/lengths.length:null,average=analyticsCentre(lengths),min=lengths.length?Math.min(...lengths):null,max=lengths.length?Math.max(...lengths):null,sd=lengths.length>1?Math.sqrt(lengths.reduce((sum,value)=>sum+(value-mean)**2,0)/(lengths.length-1)):null;
  const bleedingCycles=intervals.filter(item=>item.bleedingDays>0),bleedingDays=bleedingCycles.reduce((sum,item)=>sum+item.bleedingDays,0),cycleEntries=(Array.isArray(profileData?.cycleEntries)?profileData.cycleEntries:[]).filter(entry=>validIsoDate(entry?.date)&&entry.date>=start&&entry.date<=end);
  const starts=[...new Set(cycleEntries.filter(entry=>entry.periodStart).map(entry=>entry.date))];
- return {validRange,completedCycles:intervals.length,averageCycleLength:average,minCycleLength:min,maxCycleLength:max,cycleLengthSd:sd,bleedingDaysLogged:bleedingDays,cyclesWithBleedingLogs:bleedingCycles.length,loggedCycleDays:new Set(cycleEntries.map(entry=>entry.date)).size,periodStarts:starts.length};
+ return {validRange,completedCycles:intervals.length,averageCycleLength:average,minCycleLength:min,maxCycleLength:max,cycleLengthSd:sd,bleedingDaysLogged:bleedingDays,cyclesWithBleedingLogs:bleedingCycles.length,bleedingDaysCentre:analyticsCentre(bleedingCycles.map(item=>item.bleedingDays)),loggedCycleDays:new Set(cycleEntries.map(entry=>entry.date)).size,periodStarts:starts.length};
 }
 function analyticsSymptomFrequency(rows){
  const records=(Array.isArray(rows)?rows:[]).filter(row=>row?.cycle),loggedDates=new Set(records.map(row=>row.date)),counts=new Map();
@@ -7728,217 +7888,66 @@ function analyticsSymptomFrequency(rows){
 function renderAnalyticsCycleOverview(start,end,profileData=analyticsCurrentProfileData()){
  const host=document.getElementById("cycleStats"),count=document.getElementById("cycleStartCount");if(!host)return;
  const summary=analyticsCycleRangeSummary(start,end,profileData),average=summary.averageCycleLength===null?"—":`${analyticsFormatNumber(summary.averageCycleLength,1)} days`;
- const bleedingAverage=summary.cyclesWithBleedingLogs?summary.bleedingDaysLogged/summary.cyclesWithBleedingLogs:null,bleedingValue=bleedingAverage===null?"—":`${analyticsFormatNumber(bleedingAverage,1)} days`,bleedingMeta=summary.cyclesWithBleedingLogs?`${summary.bleedingDaysLogged} logged days across ${summary.cyclesWithBleedingLogs} cycles`:"No positive bleeding logs in completed cycles",variationValue=summary.minCycleLength===null?"—":summary.minCycleLength===summary.maxCycleLength?`${summary.minCycleLength} days`:`${summary.minCycleLength}–${summary.maxCycleLength} days`,variation=summary.cycleLengthSd===null?"—":variationValue,variationMeta=summary.cycleLengthSd===null?"Need at least two completed cycles":`SD ${Number(summary.cycleLengthSd).toFixed(1)} days · ${summary.completedCycles} cycles`;
+ const bleedingAverage=summary.cyclesWithBleedingLogs?summary.bleedingDaysCentre:null,bleedingValue=bleedingAverage===null?"—":`${analyticsFormatNumber(bleedingAverage,1)} days`,bleedingMeta=summary.cyclesWithBleedingLogs?`${summary.bleedingDaysLogged} logged days across ${summary.cyclesWithBleedingLogs} cycles`:"No positive bleeding logs in completed cycles",variationValue=summary.minCycleLength===null?"—":summary.minCycleLength===summary.maxCycleLength?`${summary.minCycleLength} days`:`${summary.minCycleLength}–${summary.maxCycleLength} days`,variation=summary.cycleLengthSd===null?"—":variationValue,variationMeta=summary.cycleLengthSd===null?"Need at least two completed cycles":`SD ${Number(summary.cycleLengthSd).toFixed(1)} days · ${summary.completedCycles} cycles`;
  if(count)count.textContent=`${summary.periodStarts} period starts in range`;
  if(!summary.validRange){host.innerHTML='<div class="text-sm muted py-3">Choose a valid date range to view cycle summaries.</div>';return}
- host.innerHTML=`<div class="tracking-stat"><div class="label">Completed cycles</div><div class="value" data-analytics-value-key="cycle-completed">${summary.completedCycles}</div><div class="text-xs muted">Ending in selected date range</div></div><div class="tracking-stat"><div class="label">Average cycle</div><div class="value" data-analytics-value-key="cycle-average">${average}</div><div class="text-xs muted">15–60 day completed intervals</div></div><div class="tracking-stat"><div class="label">Cycle variability</div><div class="value" data-analytics-value-key="cycle-variability">${variation}</div><div class="text-xs muted">${variationMeta}</div></div><div class="tracking-stat"><div class="label">Avg. bleeding days logged</div><div class="value" data-analytics-value-key="cycle-bleeding-average">${bleedingValue}</div><div class="text-xs muted">${bleedingMeta}</div></div>`;
+ host.innerHTML=`<div class="tracking-stat"><div class="label">Completed cycles</div><div class="value" data-analytics-value-key="cycle-completed">${summary.completedCycles}</div><div class="text-xs muted">Ending in selected date range</div></div><div class="tracking-stat"><div class="label">${analyticsCentreWord()} cycle</div><div class="value" data-analytics-value-key="cycle-average">${average}</div><div class="text-xs muted">15–60 day completed intervals</div></div><div class="tracking-stat"><div class="label">Cycle variability</div><div class="value" data-analytics-value-key="cycle-variability">${variation}</div><div class="text-xs muted">${variationMeta}</div></div><div class="tracking-stat"><div class="label">${analyticsUseMedian?"Median":"Avg."} bleeding days logged</div><div class="value" data-analytics-value-key="cycle-bleeding-average">${bleedingValue}</div><div class="text-xs muted">${bleedingMeta}</div></div>`;
 }
 
-// Phase F performance: a page-owned Blob Web Worker executes the existing pure D1/D2 functions off the UI thread. This is separate from app/worker.js (the unchanged Cloudflare Worker).
-const ANALYTICS_MAINTENANCE_TDEE_WORKER_FUNCTIONS=[
+// The maintenance estimator runs in a page-owned Blob Web Worker, off the UI thread. This is separate from
+// app/worker.js (the Cloudflare Worker). There is deliberately no synchronous fallback.
+const ANALYTICS_MAINTENANCE_WORKER_FUNCTIONS=[
  "dateString","today","validIsoDate","dayDifference","addIsoDays","medianValue",
- "defaultEnergyModelInputs","normalizeEnergyModelInputs","isEnergyModelCalendarDate","energyModelInputValidationErrors","energyModelDynamicCalibrationInputsMissing","energyModelForwardSimulationInputsMissing","energyModelRequiredInputsMissing",
- "hall2011MifflinRmrKcalPerDay","hall2011InitialComposition","hall2011ModelApplicabilityErrors","simulateHall2011AdultForward",
- "loggingQualityEventIsValid","loggingQualityEventOrder","loggingQualityFingerprint","loggingQualitySourceFingerprint","loggingQualityDaySourceFingerprint","loggingQualityEntryIdentity","loggingQualityDuplicateSignature","loggingQualityDayTotal","getLoggingEntryIntegrityFlags","getLoggingGlobalIntegrityIssues",
- "analyticsIsSyntheticWeightEntry","analyticsUniqueWeightMeasurements","analyticsTheilSenFitAtDate",
- "maintenanceT95","maintenanceQuantile","maintenancePearsonLagOne","maintenanceCalendarLagOne","maintenanceLatestEvents","maintenanceDayDecision","maintenanceSeed","maintenanceRandom","maintenanceTheilSenBootstrapInterval","maintenanceIntakeHacInterval","estimateStableWeightMaintenance",
- "dynamicTdeeRobustScale","dynamicTdeeHuberLoss","dynamicTdeeSimulateAtPal","dynamicTdeeFitPal","dynamicTdeeFitPalLinearized","dynamicTdeeStandardNormal","dynamicTdeeBootstrapIntervals","dynamicTdeeTrendDiagnostics","dynamicTdeeMissingRunSummary","dynamicTdeeZeroIntakeRunSummary","dynamicTdeeScenarioIntakes","dynamicTdeeFitResidualDiagnostics","calibrateDynamicTDEE"
+ "defaultEnergyModelInputs","upgradeEnergyModelInputs","normalizeEnergyModelInputs",
+ "loggingQualityEventIsValid","loggingQualityEventOrder","loggingQualityFingerprint","loggingQualitySourceFingerprint","loggingQualityDaySourceFingerprint","loggingQualityEntryIdentity","getLoggingEntryIntegrityFlags","getLoggingGlobalIntegrityIssues",
+ "analyticsUniqueWeightMeasurements","maintenanceLatestEvents","maintenanceDayDecision",
+ "maintenanceModelHallTerms","maintenanceModelDerivative","maintenanceModelStep","maintenanceModelIntake","maintenanceModelCholeskySolve","maintenanceModelLayout","maintenanceModelTransition","maintenanceModelPropagateCovariance","maintenanceModelJacobianTimes","maintenanceModelWeightRow","maintenanceModelScalarUpdate","maintenanceModelLogGamma","maintenanceModelStudentLogPdf","maintenanceModelInitialState","maintenanceModelFilter","maintenanceModelSmooth","maintenanceModelTrendWeight","maintenanceModelPredictionCheck","maintenanceModelNormalCdf","maintenanceModelMixtureQuantile","maintenanceModelSummarize","maintenanceModelEstimate",
+ "maintenanceModelDayNutrients","maintenanceModelPrepare","maintenanceModelNeeds","estimateMaintenanceModel"
 ];
-function analyticsMaintenanceTdeeSignature(profileData,start,end,options={}){
- const source=profileData&&typeof profileData==="object"?profileData:{},config=normalizeEnergyModelInputs(source.energyModelInputs),foodsForProfile=Array.isArray(source.foods)?source.foods:[],weightsForProfile=Array.isArray(source.weightEntries)?source.weightEntries:[],events=Array.isArray(source.loggingQualityEvents)?source.loggingQualityEvents:[],profileId=String(source.profileId||"unknown-profile");
- const bootstrapReplicates=Number.isInteger(options?.bootstrapReplicates)?options.bootstrapReplicates:null;
- return loggingQualitySourceFingerprint({profileId,start,end,foods:foodsForProfile,weightEntries:weightsForProfile,loggingQualityEvents:events,energyModelInputs:config,bootstrapReplicates});
+// The estimate is as of the end of the selected date range (never after today); the history chart
+// covers the selected range. Every record that can change the result is part of the signature.
+function analyticsMaintenanceAsOf(end){const now=today();return validIsoDate(end)&&end<now?end:now}
+function analyticsMaintenanceSignature(profileData,start,end){
+ const source=profileData&&typeof profileData==="object"?profileData:{};
+ return loggingQualitySourceFingerprint({version:MAINTENANCE_MODEL_RULES.version,profileId:String(source.profileId||"unknown-profile"),asOf:analyticsMaintenanceAsOf(end),historyStart:start,foods:Array.isArray(source.foods)?source.foods:[],weightEntries:Array.isArray(source.weightEntries)?source.weightEntries:[],loggingQualityEvents:Array.isArray(source.loggingQualityEvents)?source.loggingQualityEvents:[],energyModelInputs:normalizeEnergyModelInputs(source.energyModelInputs)});
 }
-function analyticsMaintenanceTdeeRememberResults(signature,results){
- analyticsMaintenanceTdeeResultsCache.set(signature,results);
- while(analyticsMaintenanceTdeeResultsCache.size>3)analyticsMaintenanceTdeeResultsCache.delete(analyticsMaintenanceTdeeResultsCache.keys().next().value);
- return results;
+function analyticsMaintenanceRememberResult(signature,result){
+ analyticsMaintenanceResultsCache.set(signature,result);
+ while(analyticsMaintenanceResultsCache.size>3)analyticsMaintenanceResultsCache.delete(analyticsMaintenanceResultsCache.keys().next().value);
+ return result;
 }
-function analyticsMaintenanceTdeeResults(profileData,start,end,options={}){
- const source=profileData&&typeof profileData==="object"?profileData:{},config=normalizeEnergyModelInputs(source.energyModelInputs),signature=analyticsMaintenanceTdeeSignature(source,start,end,options);
- if(analyticsMaintenanceTdeeResultsCache.has(signature))return analyticsMaintenanceTdeeResultsCache.get(signature);
- return analyticsMaintenanceTdeeRememberResults(signature,{d1:estimateStableWeightMaintenance(source,start,end),d2:calibrateDynamicTDEE(source,config,start,end,options)});
-}
-function analyticsMaintenanceTdeeWorkerSource(){
- if(analyticsMaintenanceTdeeWorkerSourceCache)return analyticsMaintenanceTdeeWorkerSourceCache;
- const constants=`const LOGGING_QUALITY_RULE_VERSION=${JSON.stringify(LOGGING_QUALITY_RULE_VERSION)};\nconst HALL2011_CONSTANTS=${JSON.stringify(HALL2011_CONSTANTS)};\nconst MAINTENANCE_D1_RULES=${JSON.stringify(MAINTENANCE_D1_RULES)};\nconst DYNAMIC_TDEE_D2_RULES=${JSON.stringify(DYNAMIC_TDEE_D2_RULES)};\nconst foods=[];`;
- const functions=ANALYTICS_MAINTENANCE_TDEE_WORKER_FUNCTIONS.map(name=>{
+function analyticsMaintenanceWorkerSource(){
+ if(analyticsMaintenanceWorkerSourceCache)return analyticsMaintenanceWorkerSourceCache;
+ const constants=`const LOGGING_QUALITY_RULE_VERSION=${JSON.stringify(LOGGING_QUALITY_RULE_VERSION)};\nconst HALL2011_CONSTANTS=${JSON.stringify(HALL2011_CONSTANTS)};\nconst MAINTENANCE_MODEL_RULES=${JSON.stringify(MAINTENANCE_MODEL_RULES)};\nconst foods=[];`;
+ const functions=ANALYTICS_MAINTENANCE_WORKER_FUNCTIONS.map(name=>{
   const fn=window[name];if(typeof fn!=="function")throw new Error(`Background estimator dependency is unavailable: ${name}`);
   return fn.toString();
  }).join("\n");
- const handler=`\nself.onmessage=event=>{const data=event.data||{};try{const profile=data.profile||{},config=data.config||{};const d1=estimateStableWeightMaintenance(profile,data.start,data.end);const d2=calibrateDynamicTDEE(profile,config,data.start,data.end,data.options||{});self.postMessage({results:{d1,d2}})}catch(error){self.postMessage({error:{message:String(error?.message||error),stack:String(error?.stack||"")}})}};`;
- analyticsMaintenanceTdeeWorkerSourceCache=constants+"\n"+functions+handler;
- return analyticsMaintenanceTdeeWorkerSourceCache;
+ const handler=`\nself.onmessage=event=>{const data=event.data||{};try{self.postMessage({result:estimateMaintenanceModel(data.profile||{},data.asOf,{historyStart:data.historyStart,checkpointDates:data.checkpointDates})})}catch(error){self.postMessage({error:{message:String(error?.message||error),stack:String(error?.stack||"")}})}};`;
+ analyticsMaintenanceWorkerSourceCache=constants+"\n"+functions+handler;
+ return analyticsMaintenanceWorkerSourceCache;
 }
-function analyticsMaintenanceTdeeResultsAsync(profileData,start,end,options={}){
- const source=profileData&&typeof profileData==="object"?profileData:{},config=normalizeEnergyModelInputs(source.energyModelInputs),signature=analyticsMaintenanceTdeeSignature(source,start,end,options);
- if(analyticsMaintenanceTdeeResultsCache.has(signature))return Promise.resolve(analyticsMaintenanceTdeeResultsCache.get(signature));
- if(analyticsMaintenanceTdeeResultsPending.has(signature))return analyticsMaintenanceTdeeResultsPending.get(signature);
+function analyticsMaintenanceResultAsync(profileData,start,end){
+ const source=profileData&&typeof profileData==="object"?profileData:{},signature=analyticsMaintenanceSignature(source,start,end);
+ if(analyticsMaintenanceResultsCache.has(signature))return Promise.resolve(analyticsMaintenanceResultsCache.get(signature));
+ if(analyticsMaintenanceResultsPending.has(signature))return analyticsMaintenanceResultsPending.get(signature);
  if(typeof Worker!=="function"||typeof Blob!=="function"||typeof URL?.createObjectURL!=="function")return Promise.reject(new Error("Background calculation is unavailable in this browser."));
  let worker=null,objectUrl="",timeoutId=null;
- const payload={profile:{profileId:String(source.profileId||"unknown-profile"),foods:Array.isArray(source.foods)?source.foods:[],weightEntries:Array.isArray(source.weightEntries)?source.weightEntries:[],loggingQualityEvents:Array.isArray(source.loggingQualityEvents)?source.loggingQualityEvents:[]},config,start,end,options};
+ const payload={profile:{profileId:String(source.profileId||"unknown-profile"),foods:Array.isArray(source.foods)?source.foods:[],weightEntries:Array.isArray(source.weightEntries)?source.weightEntries:[],loggingQualityEvents:Array.isArray(source.loggingQualityEvents)?source.loggingQualityEvents:[],energyModelInputs:normalizeEnergyModelInputs(source.energyModelInputs)},asOf:analyticsMaintenanceAsOf(end),historyStart:start};
  const task=new Promise((resolve,reject)=>{
   try{
-   objectUrl=URL.createObjectURL(new Blob([analyticsMaintenanceTdeeWorkerSource()],{type:"text/javascript"}));worker=new Worker(objectUrl);
+   objectUrl=URL.createObjectURL(new Blob([analyticsMaintenanceWorkerSource()],{type:"text/javascript"}));worker=new Worker(objectUrl);
    timeoutId=setTimeout(()=>reject(new Error("Background calculation exceeded its time limit.")),120000);
-   worker.onmessage=event=>{const data=event.data||{};if(data.error){reject(new Error(data.error.message||"Background calculation failed."));return}if(!data.results?.d1||!data.results?.d2){reject(new Error("Background calculation returned an incomplete result."));return}resolve(data.results)};
+   worker.onmessage=event=>{const data=event.data||{};if(data.error){reject(new Error(data.error.message||"Background calculation failed."));return}if(!data.result?.status){reject(new Error("Background calculation returned an incomplete result."));return}resolve(data.result)};
    worker.onerror=event=>reject(new Error(event.message||"Background calculation failed to start."));
    worker.onmessageerror=()=>reject(new Error("Background calculation returned data the page could not read."));
    worker.postMessage(payload);
   }catch(error){reject(error)}
- }).then(results=>analyticsMaintenanceTdeeRememberResults(signature,results)).finally(()=>{
-  if(timeoutId!==null)clearTimeout(timeoutId);if(worker)worker.terminate();if(objectUrl)URL.revokeObjectURL(objectUrl);analyticsMaintenanceTdeeResultsPending.delete(signature);
+ }).then(result=>analyticsMaintenanceRememberResult(signature,result)).finally(()=>{
+  if(timeoutId!==null)clearTimeout(timeoutId);if(worker)worker.terminate();if(objectUrl)URL.revokeObjectURL(objectUrl);analyticsMaintenanceResultsPending.delete(signature);
  });
- analyticsMaintenanceTdeeResultsPending.set(signature,task);
+ analyticsMaintenanceResultsPending.set(signature,task);
  return task;
-}
-function analyticsMaintenanceReasonText(code){
- const messages={
-  valid_explicit_observation_dates_required:"Choose valid start and end dates.",
-  observation_period_cannot_end_in_future:"The observation period cannot end in the future.",
-  observation_period_too_short:"This date range is too short. Choose a longer range.",
-  insufficient_complete_diary_days:"Too few days are marked Complete. Mark days as Complete in the Diary once they are fully logged.",
-  insufficient_calendar_coverage:"Eligible diary days do not cover enough of the calendar interval.",
-  insufficient_complete_diary_coverage:"Eligible Complete days do not cover enough of the calibration interval.",
-  insufficient_weekday_coverage:"Weekday diary coverage is too low.",
-  insufficient_weekend_coverage:"Weekend diary coverage is too low.",
-  weekday_weekend_coverage_imbalance:"Weekday and weekend coverage differ too much.",
-  missing_day_run_too_long:"A consecutive run of unobserved days is too long.",
-  missing_diary_run_too_long:"A consecutive run of unobserved diary days is too long.",
-  insufficient_weight_measurement_days:"Too few weigh-ins in this range. Weigh in more often.",
-  insufficient_weight_observation_span:"The weight measurements do not span enough of the interval.",
-  weight_measurement_gap_too_long:"There is a gap between weight measurements that exceeds the allowed interval.",
-  weight_measurements_do_not_cover_period_start:"A weight measurement is missing near the start of the selected period.",
-  weight_measurements_do_not_cover_period_end:"A weight measurement is missing near the end of the selected period.",
-  weight_measurements_do_not_cover_interval_endpoints:"Weight measurements do not cover both ends of the calibration interval.",
-  effective_calibration_period_too_short:"The effective period beginning at the initial weight measurement is too short.",
-  weight_trend_uncertainty_unavailable:"Weight-trend uncertainty could not be estimated reliably.",
-  weight_trend_serial_dependence_too_high:"Weight residuals show serial dependence beyond the estimator's supported range.",
-  weight_change_outside_equivalence_margin:"Your weight changed too much in this range for a steady-weight estimate. The metabolism model handles changing weight.",
-  weight_stability_equivalence_inconclusive:"Your weigh-ins vary too much to tell whether your weight was steady. More weigh-ins will help.",
-  invalid_weight_records_in_period:"One or more weight records in this period are invalid.",
-  invalid_weight_records_in_profile_or_period:"One or more weight records in this profile or period are invalid.",
-  weight_records_with_unassigned_dates:"A weight record has no valid date and cannot be assigned to this interval.",
-  profile_diary_integrity_issues:"Profile-wide diary integrity issues prevent calibration.",
-  profile_food_integrity_issues:"Profile-wide diary integrity issues prevent calibration.",
-  insufficient_weight_measurement_span:"Weight measurements do not span enough of the interval.",
-  insufficient_held_out_weight_measurements:"There are too few held-out weight measurements to check trajectory prediction.",
-  baseline_activity_parameter_not_identified_within_supported_range:"The baseline activity parameter is not identifiable within the supported range.",
-  baseline_activity_parameter_at_boundary:"The fitted baseline activity parameter is too close to a model boundary.",
-  baseline_activity_parameter_interval_reaches_bounds:"The uncertainty interval reaches a supported parameter boundary.",
-  baseline_expenditure_interval_too_wide_for_reliable_estimate:"The baseline expenditure interval is too wide for a reliable estimate.",
-  held_out_trajectory_prediction_failed:"The fitted model does not predict the held-out weight observations accurately enough.",
-  held_out_residual_trend_suggests_activity_change_or_model_mismatch:"The held-out weights show a trend the fitted constant-activity model does not explain.",
-  systematic_weight_residual_drift_suggests_model_mismatch_or_activity_change:"The full-period residuals show a trend consistent with model mismatch or activity change.",
-  missing_day_assumptions_change_estimate_too_much:"Plausible missing-day intake scenarios change the estimate too much.",
-  no_usable_complete_diary_intake:"No usable days are marked Complete in this range.",
-  phase_c_model_not_applicable_to_initial_measurement:"The initial body measurements are outside the published model's supported applicability range.",
-  manual_physiological_measurements_do_not_match_initial_weight_date:"A manually measured physiological input does not match the date of the initial weight measurement.",
-  invalid_or_incomplete_phase_c_inputs:"The Phase C physiological inputs need to be corrected in Settings.",
-  invalid_or_incomplete_model_inputs:"The Phase C model inputs need to be corrected in Settings.",
-  missing_phase_c_physiological_inputs:"Required physiological model inputs are missing. PAL is fitted during dynamic calibration and does not need to be entered.",
-  weight_observation_variability_too_high_for_calibration:"Scale-weight variation is too high for this calibration method.",
-  weight_parameter_bootstrap_failed:"The repeated uncertainty refits did not produce enough valid estimates.",
-  weight_residual_variation_unavailable:"Not enough weigh-ins to judge how much your weight varies day to day."
- };
- return messages[code]||"The available records do not meet all estimator requirements.";
-}
-function analyticsMaintenanceReviewCounts(events,start,end){
- const latest=new Map();
- for(const event of Array.isArray(events)?events:[]){
-  if(!loggingQualityEventIsValid(event)||event.type!=="flag_review"||event.date<start||event.date>end)continue;
-  const key=`${event.date}\u001f${event.flagKey}\u001f${event.ruleVersion}`,previous=latest.get(key);
-  if(!previous||loggingQualityEventOrder(previous,event)<0)latest.set(key,event);
- }
- const reviewed=[...latest.values()].filter(event=>event.reviewed);
- return {reviewedAcknowledgements:reviewed.length,reviewedDays:new Set(reviewed.map(event=>event.date)).size};
-}
-function analyticsMaintenanceRoundedKcal(value){return Number.isFinite(Number(value))?Math.round(Number(value)/25)*25:null}
-function analyticsMaintenanceKcalText(value){const rounded=analyticsMaintenanceRoundedKcal(value);return rounded===null?"—":`${analyticsFormatNumber(rounded)} kcal/day`}
-function analyticsMaintenanceIntervalText(lower,upper){
- if(!Number.isFinite(Number(lower))||!Number.isFinite(Number(upper)))return "95% interval unavailable";
- const lowerRounded=Math.floor(Number(lower)/25)*25,upperRounded=Math.ceil(Number(upper)/25)*25;
- return `95% interval: ${analyticsFormatNumber(lowerRounded)} to ${analyticsFormatNumber(upperRounded)} kcal/day`;
-}
-function analyticsMaintenanceCoverageText(result,isD2=false){
- const counts=result?.counts;if(!counts)return "Coverage unavailable";
- const total=Number(isD2?counts.effectiveCalendarDays:counts.calendarDays),complete=Number(counts.completeDiaryDays),eligible=Number(counts.eligibleCompleteDays);
- if(!(total>0))return "Coverage unavailable";
- const completePct=Number.isFinite(Number(counts.completeDiaryDayPercent))?Number(counts.completeDiaryDayPercent):Number(counts.completeDayPercent);
- const eligiblePct=Number(counts.eligibleDayPercent);
- return `Complete ${complete}/${total} (${analyticsFormatNumber(completePct,1)}%) · eligible ${eligible}/${total} (${analyticsFormatNumber(eligiblePct,1)}%)`;
-}
-function analyticsMaintenanceExclusionText(result){
- const counts=result?.counts;if(!counts)return "Exclusion counts unavailable";
- return `${Number(counts.explicitlyExcludedDays)||0} excluded · ${Number(counts.partialDays)||0} Partial · ${Number(counts.notConfirmedDays)||0} Not confirmed`;
-}
-function analyticsMaintenanceEstimateState(result,kind){
- if(result?.readinessState==="ready")return "Estimate ready";
- if(kind==="d1"&&result?.readinessState==="not_stable")return "Weight wasn't steady";
- return "Not enough data yet";
-}
-// 2.18.04: per-date review of dates the D1/D2 estimators do not use. Each date is classified with the
-// same helpers and the same eligibility condition used inside estimateStableWeightMaintenance() and
-// calibrateDynamicTDEE() (Phase A latest events, stale-decision invalidation, entry integrity and day
-// total). This performs no estimation, runs only when the user opens the list, and never writes data.
-const ANALYTICS_MAINTENANCE_UNUSED_REASON_LABELS=Object.freeze({user_excluded:"Excluded by you",partial:"Marked Partial",not_confirmed:"Not confirmed",integrity_issue:"Diary integrity issue",day_total_unavailable:"Day total unavailable"});
-function analyticsMaintenanceUnusedDays(profileData,start,end){
- const source=profileData&&typeof profileData==="object"?profileData:{},foodsForProfile=Array.isArray(source.foods)?source.foods:[],events=Array.isArray(source.loggingQualityEvents)?source.loggingQualityEvents:[];
- if(!validIsoDate(start)||!validIsoDate(end)||start>end)return [];
- const eventsByDate=maintenanceLatestEvents(events),globalIntegrity=getLoggingGlobalIntegrityIssues(foodsForProfile),calendarDays=dayDifference(start,end)+1,rows=[];
- for(let offset=0;offset<calendarDays;offset++){
-  const date=addIsoDays(start,offset),day=maintenanceDayDecision(date,foodsForProfile,eventsByDate,globalIntegrity);
-  const hardFlags=getLoggingEntryIntegrityFlags(date,foodsForProfile),dayTotal=day.status==='complete'&&day.decision!=='exclude'&&!hardFlags.length?loggingQualityDayTotal(date,foodsForProfile):null;
-  const isEligible=day.status==='complete'&&day.decision!=='exclude'&&!hardFlags.length&&dayTotal!==null;
-  if(isEligible)continue;
-  const reasons=[];
-  if(day.decision==='exclude')reasons.push("user_excluded");
-  if(day.status==='partial')reasons.push("partial");else if(day.status!=='complete')reasons.push("not_confirmed");
-  if(hardFlags.length)reasons.push("integrity_issue");
-  if(!reasons.length)reasons.push("day_total_unavailable");
-  rows.push({date,status:day.status,decision:day.decision,reasons,staleDecision:day.stale===true,staleReason:day.stale?day.staleReason:""});
- }
- return rows;
-}
-function hideAnalyticsMaintenanceUnusedDays(){
- const details=document.getElementById("analyticsMaintenanceUnusedDays");if(!details)return;
- details.classList.add("hidden");delete details.dataset.signature;
- document.getElementById("analyticsMaintenanceUnusedDayList")?.replaceChildren();
-}
-function renderAnalyticsMaintenanceUnusedDays(results,profileData,start,end,signature){
- const details=document.getElementById("analyticsMaintenanceUnusedDays"),list=document.getElementById("analyticsMaintenanceUnusedDayList"),count=document.getElementById("analyticsMaintenanceUnusedDayCount"),note=document.getElementById("analyticsMaintenanceUnusedDayNote");
- if(!details||!list)return;
- const d1Counts=results?.d1?.counts,calendarDays=Number(d1Counts?.calendarDays),eligibleDays=Number(d1Counts?.eligibleCompleteDays);
- if(!d1Counts||!(calendarDays>0)||!Number.isFinite(eligibleDays)){hideAnalyticsMaintenanceUnusedDays();return;}
- const unused=Math.max(0,calendarDays-eligibleDays),d2Start=results?.d2?.counts?results.d2.observationDates?.calibrationStart||"":"";
- details.classList.remove("hidden");
- if(count)count.textContent=`${analyticsFormatNumber(unused)} ${unused===1?"date":"dates"}`;
- if(note)note.textContent=`Dates in ${analyticsFormatDateRange(start,end)} that D1 does not count as eligible observed diary intake. Where D2 can calibrate, its period begins at the initial weight measurement${d2Start?` on ${analyticsFormatDateRange(d2Start,d2Start)}`:""}. Within that period, D2 represents unobserved days in its central fit using the observed eligible-day mean as an explicit assumption; separate 80%, 100% and 120% missing-day scenarios show sensitivity. These assumptions are not observed intake or diary records. Original diary records are unchanged. Review day opens that date's Diary logging-quality controls; it does not change any decision.`;
- if(!details.open){list.replaceChildren();delete details.dataset.signature;return;}
- if(details.dataset.signature===signature&&list.childElementCount)return;
- const rows=analyticsMaintenanceUnusedDays(profileData,start,end),fragment=document.createDocumentFragment();
- if(!rows.length){const item=document.createElement("li");item.className="analytics-maintenance-meta";item.textContent="Every date in this range is used by the estimators.";fragment.appendChild(item);}
- for(const row of rows){
-  const label=analyticsFormatDateRange(row.date,row.date),item=document.createElement("li"),text=document.createElement("div"),dateLine=document.createElement("div"),reasonLine=document.createElement("div"),button=document.createElement("button");
-  item.className="analytics-maintenance-unused-row";item.dataset.date=row.date;item.dataset.reasons=row.reasons.join(" ");item.dataset.staleDecision=row.staleDecision?"true":"false";
-  dateLine.className="analytics-maintenance-unused-date";dateLine.textContent=label;
-  const notes=row.reasons.map(code=>ANALYTICS_MAINTENANCE_UNUSED_REASON_LABELS[code]||code);
-  if(row.staleDecision)notes.push("earlier decision needs review and is not applied");
-  if(d2Start&&row.date<d2Start)notes.push("before the Dynamic TDEE period");
-  reasonLine.className="analytics-maintenance-unused-reasons";reasonLine.textContent=notes.join(" · ");
-  text.append(dateLine,reasonLine);
-  button.type="button";button.className="analytics-maintenance-link";button.textContent="Review day";button.dataset.date=row.date;button.setAttribute("aria-label",`Review diary logging quality for ${label}`);
-  button.addEventListener("click",()=>openAnalyticsLoggingReviewDate(button.dataset.date));
-  item.append(text,button);fragment.appendChild(item);
- }
- list.replaceChildren(fragment);details.dataset.signature=signature;
-}
-function handleAnalyticsMaintenanceUnusedDaysToggle(){
- const details=document.getElementById("analyticsMaintenanceUnusedDays");if(!details||details.classList.contains("hidden"))return;
- const profileData=analyticsCurrentProfileData(),start=document.getElementById("analyticsStartDate")?.value||"",end=document.getElementById("analyticsEndDate")?.value||"";
- const profileDataForAnalysis={...profileData,energyModelInputs:normalizeEnergyModelInputs(profileData.energyModelInputs)},signature=analyticsMaintenanceTdeeSignature(profileDataForAnalysis,start,end),results=analyticsMaintenanceTdeeResultsCache.get(signature);
- if(!results){hideAnalyticsMaintenanceUnusedDays();return;}
- renderAnalyticsMaintenanceUnusedDays(results,profileDataForAnalysis,start,end,signature);
 }
 // Scrolls only the named container (or the document). Element.scrollIntoView() can also pan the visual
 // viewport and every ancestor scroller, which is not wanted when moving between overlays.
@@ -7948,22 +7957,6 @@ function scrollElementWithinContainer(element,container=null,align="center"){
  const rect=element.getBoundingClientRect(),viewTop=isRoot?0:scroller.getBoundingClientRect().top,viewHeight=isRoot?(window.visualViewport?.height||window.innerHeight):scroller.clientHeight;
  const delta=rect.top-viewTop-(align==="center"?Math.max(0,(viewHeight-rect.height)/2):0);
  if(isRoot)window.scrollTo(0,Math.max(0,window.scrollY+delta));else scroller.scrollTop=Math.max(0,scroller.scrollTop+delta);
-}
-// Navigation only: opens the expanded diary's logging-quality controls for the exact date.
-function openAnalyticsLoggingReviewDate(value){
- if(!validIsoDate(value))return false;
- closeAnalyticsScreen();
- setSelectedDate(value,{animate:false});
- openFoodDiaryScreen();
- const panel=document.getElementById("loggingQualityExpanded");
- if(panel){if(!panel.hasAttribute("tabindex"))panel.setAttribute("tabindex","-1");panel.scrollIntoView?.({block:"start"});panel.focus({preventScroll:true});}
- return true;
-}
-const ANALYTICS_D2_SETTINGS_REASON_CODES=new Set(["missing_phase_c_physiological_inputs","invalid_or_incomplete_phase_c_inputs","invalid_or_incomplete_model_inputs","manual_physiological_measurements_do_not_match_initial_weight_date"]);
-function analyticsMaintenanceD2NeedsSettings(d2,modelInputs){
- if(!d2||d2.readinessState==="ready")return false;
- const reasons=Array.isArray(d2.reasonCodes)?d2.reasonCodes:[];
- return energyModelDynamicCalibrationInputsMissing(modelInputs).length>0||energyModelInputValidationErrors(modelInputs).length>0||reasons.some(code=>ANALYTICS_D2_SETTINGS_REASON_CODES.has(code));
 }
 // Reuses the existing Settings sheet. Analytics is closed first because detail screens sit above modals.
 function openAnalyticsEnergyModelSettings(){
@@ -7989,127 +7982,67 @@ function returnToAnalyticsAfterEnergyModelSettings(state){
  if(analyticsActiveTab==="overview")scrollElementWithinContainer(document.getElementById("analyticsMaintenanceTdeePanel"),document.getElementById("analyticsDetailBody"),"start");
  return true;
 }
-// Each ready estimate is drawn as a dot (estimate) on a bar (its 95% interval), with the
-// calorie goal marked, on one scale shared by both cards. Display only.
-function renderAnalyticsMaintenanceRangeBars(d1,d2){
- const hosts=[document.getElementById("analyticsMaintenanceD1RangeBar"),document.getElementById("analyticsMaintenanceD2RangeBar")],items=[d1,d2],goal=Number(goals?.calories);
- const ok=item=>item&&[item.kcalPerDay,item.lower95KcalPerDay,item.upper95KcalPerDay].every(v=>Number.isFinite(Number(v)));
- const values=items.filter(ok).flatMap(item=>[Number(item.lower95KcalPerDay),Number(item.upper95KcalPerDay)]).concat(goal>0?[goal]:[]);
- if(!items.some(ok)){hosts.forEach(h=>{if(h)h.innerHTML=""});return}
- const lo=Math.min(...values),hi=Math.max(...values),pad=Math.max(50,(hi-lo)*.12),min=lo-pad,max=hi+pad,pos=v=>((Number(v)-min)/(max-min)*100).toFixed(2);
- hosts.forEach((host,i)=>{if(!host)return;const item=items[i];if(!ok(item)){host.innerHTML="";return}
-  host.innerHTML=`<div class="analytics-range-viz-track"><span class="analytics-range-viz-interval" style="left:${pos(item.lower95KcalPerDay)}%;width:${(pos(item.upper95KcalPerDay)-pos(item.lower95KcalPerDay)).toFixed(2)}%"></span><span class="analytics-range-viz-dot" style="left:${pos(item.kcalPerDay)}%"></span>${goal>0?`<span class="analytics-range-viz-goal" style="left:${pos(goal)}%"></span>`:""}</div><div class="analytics-range-viz-key">${goal>0?`<span>│ Your goal ${analyticsFormatNumber(goal)} kcal</span>`:""}<span>● estimate · bar = 95% interval</span></div>`});
+function analyticsMaintenanceKcalText(value){return Number.isFinite(Number(value))?`${analyticsFormatNumber(Math.round(Number(value)/10)*10)} kcal/day`:"—"}
+// One estimate drawn as a dot on its 95% interval bar, with the calorie goal marked. Display only.
+function renderAnalyticsMaintenanceRangeBar(result){
+ const host=document.getElementById("analyticsMaintenanceRangeBar");if(!host)return;
+ const goal=Number(goals?.calories);
+ if(!result||result.status!=="ready"){host.innerHTML="";return}
+ const values=[result.lower95,result.upper95].concat(goal>0?[goal]:[]),lo=Math.min(...values),hi=Math.max(...values),pad=Math.max(50,(hi-lo)*.12),min=lo-pad,max=hi+pad,pos=v=>((Number(v)-min)/(max-min)*100).toFixed(2);
+ host.innerHTML=`<div class="analytics-range-viz-track"><span class="analytics-range-viz-interval" style="left:${pos(result.lower95)}%;width:${(pos(result.upper95)-pos(result.lower95)).toFixed(2)}%"></span><span class="analytics-range-viz-dot" style="left:${pos(result.kcalPerDay)}%"></span>${goal>0?`<span class="analytics-range-viz-goal" style="left:${pos(goal)}%"></span>`:""}</div><div class="analytics-range-viz-key">${goal>0?`<span>│ Your goal ${analyticsFormatNumber(goal)} kcal</span>`:""}<span>● estimate · bar = 95% range</span></div>`;
 }
-function renderAnalyticsMaintenanceTdee(start,end,profileData=analyticsCurrentProfileData(),rangeInvalid=false){
- const put=(id,value)=>{const node=document.getElementById(id);if(node)node.textContent=value;};
- const d1Value=document.getElementById("analyticsMaintenanceD1Value"),d2Value=document.getElementById("analyticsMaintenanceD2Value"),d1State=document.getElementById("analyticsMaintenanceD1State"),d2State=document.getElementById("analyticsMaintenanceD2State");
- const setValue=(node,value)=>{if(node)node.textContent=value;};
- const d1Period=document.getElementById("analyticsMaintenanceD1Period"),d2Period=document.getElementById("analyticsMaintenanceD2Period"),d2Trajectory=document.getElementById("analyticsMaintenanceD2Trajectory");
- renderActivityShiftNote(rangeInvalid?"":start,end);
- if(rangeInvalid||!validIsoDate(start)||!validIsoDate(end)||start>end){
-  renderAnalyticsMaintenanceRangeBars(null,null);
-  put("analyticsMaintenanceRange","Invalid date range");setValue(d1Value,"—");setValue(d2Value,"—");setValue(d1State,"Choose valid dates");setValue(d2State,"Choose valid dates");put("analyticsMaintenanceD1Interval","No estimate for an invalid range.");put("analyticsMaintenanceD2Interval","No estimate for an invalid range.");setValue(d1Period,"");setValue(d2Period,"");setValue(d2Trajectory,"");put("analyticsMaintenanceD2Inputs","");put("analyticsMaintenanceD2Sensitivity","");put("analyticsMaintenanceWeightTrend","—");put("analyticsMaintenanceWeightMeta","Choose a valid date range.");put("analyticsMaintenanceCompleteness","—");put("analyticsMaintenanceCompletenessMeta","");put("analyticsMaintenanceCoverage","—");put("analyticsMaintenanceCoverageMeta","");put("analyticsMaintenanceExclusions","—");put("analyticsMaintenanceReviewMeta","");document.getElementById("analyticsMaintenanceCycleContext")?.classList.add("hidden");document.getElementById("analyticsMaintenanceD2SettingsAction")?.classList.add("hidden");hideAnalyticsMaintenanceUnusedDays();return;
- }
- const profileDataForAnalysis={...(profileData||{}),energyModelInputs:normalizeEnergyModelInputs(profileData?.energyModelInputs)},signature=analyticsMaintenanceTdeeSignature(profileDataForAnalysis,start,end),results=analyticsMaintenanceTdeeResultsCache.get(signature),unit=document.getElementById("weightChartUnit")?.value||"lb";
- put("analyticsMaintenanceRange",analyticsFormatDateRange(start,end));
- if(!results){
-  renderAnalyticsMaintenanceRangeBars(null,null);
-  document.getElementById("analyticsMaintenanceD2SettingsAction")?.classList.add("hidden");hideAnalyticsMaintenanceUnusedDays();
-  setValue(d1Value,"—");setValue(d2Value,"—");setValue(d1State,"Calculating…");setValue(d2State,"Calculating…");
-  put("analyticsMaintenanceD1Interval","Working this out in the background. Nothing is shown until it finishes.");put("analyticsMaintenanceD2Interval","Working this out in the background. Nothing is shown until it finishes.");
-  setValue(d1Period,`D1 observation period: ${analyticsFormatDateRange(start,end)}`);setValue(d2Period,`Requested period: ${analyticsFormatDateRange(start,end)}`);setValue(d2Trajectory,"");put("analyticsMaintenanceD2Inputs","");put("analyticsMaintenanceD2Sensitivity","");
-  put("analyticsMaintenanceWeightTrend","Calculating…");put("analyticsMaintenanceWeightMeta","Weight trend and diary coverage will appear with the estimator results.");
-  put("analyticsMaintenanceCompleteness","Calculating…");put("analyticsMaintenanceCompletenessMeta","");put("analyticsMaintenanceCoverage","Calculating…");put("analyticsMaintenanceCoverageMeta","");put("analyticsMaintenanceExclusions","Calculating…");put("analyticsMaintenanceReviewMeta","");
-  const pendingCycleHost=document.getElementById("analyticsMaintenanceCycleContext"),pink=isPinkProfileActive();if(pendingCycleHost){pendingCycleHost.classList.toggle("hidden",!pink);if(pink){const summary=analyticsCycleRangeSummary(start,end,profileDataForAnalysis);put("analyticsMaintenanceCycleSummary",summary.periodStarts?`${summary.periodStarts} recorded period starts in range · ${summary.completedCycles} completed intervals · cycle tracking remains optional` : "No recorded period starts in this range. Cycle tracking is optional.");}}
-  analyticsMaintenanceTdeeResultsAsync(profileDataForAnalysis,start,end).then(()=>{
+// Smoothed history: the line is the estimate each day with everything known now, the band its 95% range.
+function renderAnalyticsMaintenanceHistory(result,start){
+ const host=document.getElementById("analyticsMaintenanceHistoryChart");if(!host)return;
+ const rows=(result?.history||[]).filter(row=>!start||row.date>=start);
+ if(rows.length<7){host.innerHTML="";host.classList.add("hidden");return}
+ host.classList.remove("hidden");
+ const width=320,height=128,left=40,right=8,top=8,bottom=20,lo=Math.min(...rows.map(r=>r.lower95)),hi=Math.max(...rows.map(r=>r.upper95)),span=Math.max(100,hi-lo),min=lo-span*.05,max=hi+span*.05;
+ const x=i=>left+(width-left-right)*(rows.length===1?0:i/(rows.length-1)),y=v=>top+(height-top-bottom)*(1-(v-min)/(max-min)),pts=key=>rows.map((r,i)=>`${x(i).toFixed(1)},${y(r[key]).toFixed(1)}`);
+ const band=[...pts("upper95"),...pts("lower95").reverse()].join(" "),line=pts("kcal").join(" "),fmt=v=>analyticsFormatNumber(Math.round(v/10)*10);
+ host.innerHTML=`<svg viewBox="0 0 ${width} ${height}" class="analytics-maintenance-history-svg" role="img" aria-label="Maintenance estimate from ${analyticsFormatDateRange(rows[0].date,rows[rows.length-1].date)}: ${fmt(rows[0].kcal)} to ${fmt(rows[rows.length-1].kcal)} kcal a day"><polygon points="${band}" class="analytics-maintenance-history-band"/><polyline points="${line}" class="analytics-maintenance-history-line" fill="none"/><text x="${left-4}" y="${y(max)+10}" text-anchor="end">${fmt(max)}</text><text x="${left-4}" y="${y(min)}" text-anchor="end">${fmt(min)}</text><text x="${left}" y="${height-4}">${escapeHTML(formatShortDate(rows[0].date))}</text><text x="${width-right}" y="${height-4}" text-anchor="end">${escapeHTML(formatShortDate(rows[rows.length-1].date))}</text></svg>`;
+}
+function analyticsMaintenanceNeedsText(result){
+ const labels={weigh_ins:"Weigh in most mornings",complete_days:"Mark fully logged days Complete",profile_inputs:"Add age, height and sex in Settings"},items=(result?.needs||[]).map(key=>labels[key]).filter(Boolean);
+ if(result?.weeksToEstimate)items.push(`About ${result.weeksToEstimate} more week${result.weeksToEstimate===1?"":"s"} at your current pace`);
+ return items;
+}
+function renderAnalyticsMaintenance(start,end,profileData=analyticsCurrentProfileData(),rangeInvalid=false){
+ const put=(id,value)=>{const node=document.getElementById(id);if(node)node.textContent=value},show=(id,on)=>document.getElementById(id)?.classList.toggle("hidden",!on);
+ const needsHost=document.getElementById("analyticsMaintenanceNeeds"),setNeeds=items=>{if(!needsHost)return;needsHost.innerHTML=items.map(text=>`<li>${escapeHTML(text)}</li>`).join("");needsHost.classList.toggle("hidden",!items.length)};
+ const clear=(state,message)=>{put("analyticsMaintenanceValue","—");put("analyticsMaintenanceState",state);put("analyticsMaintenanceInterval",message);setNeeds([]);show("analyticsMaintenanceSettingsAction",false);renderAnalyticsMaintenanceRangeBar(null);renderAnalyticsMaintenanceHistory(null);put("analyticsMaintenanceDays","");put("analyticsMaintenancePredictionNote","")};
+ if(rangeInvalid||!validIsoDate(start)||!validIsoDate(end)||start>end){put("analyticsMaintenanceRange","Invalid date range");clear("Choose valid dates","No estimate for an invalid date range.");return}
+ const asOf=analyticsMaintenanceAsOf(end),signature=analyticsMaintenanceSignature(profileData,start,end),result=analyticsMaintenanceResultsCache.get(signature);
+ put("analyticsMaintenanceRange",`As of ${formatShortDate(asOf)}`);
+ if(!result){
+  clear("Calculating…","Working this out in the background.");
+  analyticsMaintenanceResultAsync(profileData,start,end).then(()=>{
    const current=analyticsCurrentProfileData(),currentStart=document.getElementById("analyticsStartDate")?.value||"",currentEnd=document.getElementById("analyticsEndDate")?.value||"";
-   if(analyticsActiveTab==="overview"&&currentStart===start&&currentEnd===end&&analyticsMaintenanceTdeeSignature(current,currentStart,currentEnd)===signature)renderAnalyticsMaintenanceTdee(start,end,current,false);
+   if(analyticsActiveTab==="overview"&&currentStart===start&&currentEnd===end&&analyticsMaintenanceSignature(current,currentStart,currentEnd)===signature)renderAnalyticsMaintenance(start,end,current,false);
   }).catch(error=>{
    const current=analyticsCurrentProfileData(),currentStart=document.getElementById("analyticsStartDate")?.value||"",currentEnd=document.getElementById("analyticsEndDate")?.value||"";
-   if(analyticsActiveTab!=="overview"||currentStart!==start||currentEnd!==end||analyticsMaintenanceTdeeSignature(current,currentStart,currentEnd)!==signature)return;
-   setValue(d1Value,"—");setValue(d2Value,"—");setValue(d1State,"Background calculation unavailable");setValue(d2State,"Background calculation unavailable");
-   const message=`The browser could not complete background analysis. No estimate is displayed. ${String(error?.message||"Try a browser with background calculation support.")}`;
-   put("analyticsMaintenanceD1Interval",message);put("analyticsMaintenanceD2Interval",message);
+   if(analyticsActiveTab!=="overview"||currentStart!==start||currentEnd!==end||analyticsMaintenanceSignature(current,currentStart,currentEnd)!==signature)return;
+   clear("Background calculation unavailable",`No estimate is shown. ${String(error?.message||"Try a browser with background calculation support.")}`);
   });
   return;
  }
- const d1=results.d1,d2=results.d2;
- document.getElementById("analyticsMaintenanceD2SettingsAction")?.classList.toggle("hidden",!analyticsMaintenanceD2NeedsSettings(d2,profileDataForAnalysis.energyModelInputs));
- setValue(d1State,analyticsMaintenanceEstimateState(d1,"d1"));setValue(d2State,analyticsMaintenanceEstimateState(d2,"d2"));
- if(d1.readinessState==="ready"&&d1.maintenanceIntake){
-  setValue(d1Value,analyticsMaintenanceKcalText(d1.maintenanceIntake.kcalPerDay));
-  put("analyticsMaintenanceD1Interval",analyticsMaintenanceIntervalText(d1.maintenanceIntake.lower95KcalPerDay,d1.maintenanceIntake.upper95KcalPerDay));
- }else{
-  setValue(d1Value,"—");
-  const reason=d1.reasonCodes?.[0];put("analyticsMaintenanceD1Interval",reason?analyticsMaintenanceReasonText(reason):"Not enough reliable data to estimate recorded-intake maintenance.");
- }
- const d1Start=d1.observationDates?.start||start,d1End=d1.observationDates?.end||end;
- setValue(d1Period,`D1 observation period: ${analyticsFormatDateRange(d1Start,d1End)} · ${d1.counts?.calendarDays||d1.calendarDays||0} calendar days`);
- if(d2.readinessState==="ready"&&d2.baselineExpenditure){
-  setValue(d2Value,analyticsMaintenanceKcalText(d2.baselineExpenditure.kcalPerDay));
-  put("analyticsMaintenanceD2Interval",analyticsMaintenanceIntervalText(d2.baselineExpenditure.lower95KcalPerDay,d2.baselineExpenditure.upper95KcalPerDay));
-  const pal=d2.baselineParameter?.fittedPAL,initialDate=d2.observationDates?.calibrationStart||d2.observationDates?.requestedStart;
-  setValue(d2Period,`Calibration period: ${initialDate?analyticsFormatDateRange(initialDate,end):analyticsFormatDateRange(start,end)} · baseline fitted PAL ${Number.isFinite(pal)?pal.toFixed(2):"—"}`);
-  const trajectory=Array.isArray(d2.dynamicExpenditureTrajectory)?d2.dynamicExpenditureTrajectory:[],last=trajectory[trajectory.length-1];
-  setValue(d2Trajectory,last?`Modelled at period end (${last.date}): ${analyticsMaintenanceKcalText(last.modelledExpenditureKcalPerDay)} · no separate endpoint interval` : "No end-date model trajectory is available.");
-  const inputs=d2.modelInputsUsed||{},equation=inputs.modelSexParameterization?`${inputs.modelSexParameterization} equation parameterization`:"equation parameterization unavailable",rmrSource=inputs.measuredRestingMetabolicRate?"measured RMR":"Mifflin–St Jeor RMR equation",rmrValue=Number(d2.baselineExpenditure.restingMetabolicRateKcalPerDay),bodyFatSource=inputs.initialBodyFatSource==="user_supplied"?"dated user-supplied measurement":inputs.initialBodyFatSource==="jackson_regression_estimate"?"Jackson regression estimate":"initialization source unavailable",bodyFatValue=Number(inputs.initialBodyFatPercent);
-  const rmrText=Number.isFinite(rmrValue)?`RMR ${analyticsFormatNumber(rmrValue)} kcal/day (${rmrSource})`:`RMR source: ${rmrSource}`,bodyFatText=Number.isFinite(bodyFatValue)?`initial body fat ${analyticsFormatNumber(bodyFatValue,1)}% (${bodyFatSource})`:bodyFatSource;
-  setValue(document.getElementById("analyticsMaintenanceD2Inputs"),`Fixed inputs: age ${inputs.ageYears??"—"} · height ${inputs.heightCm??"—"} cm · ${equation} · ${rmrText} · ${bodyFatText} · baseline carbohydrate fraction ${analyticsFormatNumber((inputs.baselineCarbohydrateEnergyFraction??0.5)*100,0)}%`);
-  const missingRows=d2.missingDaySensitivity||[],reportingRows=d2.reportedIntakeSensitivity||[],missingScenarios=missingRows.map(item=>item.baselineExpenditureKcalPerDay).filter(Number.isFinite),reportingScenarios=reportingRows.map(item=>item.baselineExpenditureKcalPerDay).filter(Number.isFinite),missingFactors=missingRows.map(item=>Number(item.missingDayIntakeMultiplier)).filter(Number.isFinite),reportingFactors=reportingRows.map(item=>Number(item.assumedActualToRecordedIntakeMultiplier??item.assumedReportedIntakeMultiplier)).filter(Number.isFinite),heldOut=d2.weightFit?.heldOut,scenarioRange=values=>values.length?`${analyticsFormatNumber(Math.round(Math.min(...values)))}–${analyticsFormatNumber(Math.round(Math.max(...values)))} kcal/day`:"unavailable",factorRange=values=>values.length?`${Math.round(Math.min(...values)*100)}–${Math.round(Math.max(...values)*100)}%`:"unavailable";
-  const missingText=d2.baselineMissingDayScenario?.missingDays?`${d2.baselineMissingDayScenario.missingDays} unobserved dates; missing-day scenarios (${factorRange(missingFactors)} of observed-day mean): ${scenarioRange(missingScenarios)}`:"No unobserved dates in the central calibration interval";
-  const reportingText=`assumed actual-intake scenarios (${factorRange(reportingFactors)} of logged intake; below 100% = possible over-reporting, above 100% = possible under-reporting): ${scenarioRange(reportingScenarios)}`;
-  const holdoutText=heldOut?`Held-out prediction: ${heldOut.heldOutMeasurements} weights · RMSE ${analyticsFormatNumber(heldOut.rmseKg,2)} kg · bias ${analyticsFormatSigned(heldOut.meanBiasKg,2," kg")}`:"Held-out prediction diagnostics unavailable";
-  setValue(document.getElementById("analyticsMaintenanceD2Sensitivity"),`${missingText} · ${reportingText} · ${holdoutText}`);
- }else{
-  setValue(d2Value,"—");
-  const reasons=Array.isArray(d2.reasonCodes)?d2.reasonCodes:[],missing=energyModelDynamicCalibrationInputsMissing(profileDataForAnalysis.energyModelInputs),inputErrors=energyModelInputValidationErrors(profileDataForAnalysis.energyModelInputs);
-  const primary=reasons[0]?analyticsMaintenanceReasonText(reasons[0]):"Not enough reliable data for dynamic calibration.";
-  const inputMessage=inputErrors.length?"Correct the Phase C model inputs in Settings before calibration.":missing.length?`Add ${missing.join(", ")} in Settings > Energy model inputs before calibration.`:"";
-  put("analyticsMaintenanceD2Interval",[primary,inputMessage].filter(Boolean).join(" "));
-  const calibrationStart=d2.observationDates?.calibrationStart;
-  setValue(d2Period,`Requested period: ${analyticsFormatDateRange(start,end)}${calibrationStart?` · initial weight ${calibrationStart}`:""}`);
-  setValue(d2Trajectory,"");put("analyticsMaintenanceD2Inputs","");put("analyticsMaintenanceD2Sensitivity","");
- }
- const wt=d1.weightTrend;
- if(wt&&Number.isFinite(wt.estimatedChangePercent)){
-  put("analyticsMaintenanceWeightTrend",`${analyticsFormatSigned(wt.estimatedChangePercent,1,"%")} · ${analyticsFormatSigned(kgToWeight(wt.estimatedChangeKg,unit),1,` ${weightUnitLabel(unit)}`)}`);
-  const lower=Number.isFinite(wt.lower95ChangePercent)?analyticsFormatSigned(wt.lower95ChangePercent,1,"%"):"—",upper=Number.isFinite(wt.upper95ChangePercent)?analyticsFormatSigned(wt.upper95ChangePercent,1,"%"):"—",state=wt.stability==="stable"?"inside":wt.stability==="not_stable"?"outside":"not established";
-  const bridgeCount=Number(d1.counts?.syntheticWeightBridgeEntries)||0,actualGap=Number(d1.counts?.maximumObservedWeightGapDays),coveredGap=Number(d1.counts?.maximumWeightMeasurementGapDays);
-  put("analyticsMaintenanceWeightMeta",`Weight change over the range from ${wt.measurementDays||0} actual weigh-in dates · 95% range ${lower} to ${upper} · steady-weight test (±${wt.equivalenceMarginPercent??3}%): ${state}${bridgeCount?` · ${bridgeCount} synthetic points bridge gaps (actual max gap ${actualGap} days; covered gap ${coveredGap} days). Synthetic values are excluded from the fit and interval.`:""}`);
- }else{
-  put("analyticsMaintenanceWeightTrend",wt?.measurementDays?`${wt.measurementDays} actual weigh-in date${wt.measurementDays===1?"":"s"}`:"—");
-  const bridgeCount=Number(d1.counts?.syntheticWeightBridgeEntries)||0,actualGap=Number(d1.counts?.maximumObservedWeightGapDays),coveredGap=Number(d1.counts?.maximumWeightMeasurementGapDays);
-  put("analyticsMaintenanceWeightMeta",`${wt?.reason?analyticsMaintenanceReasonText(wt.reason):"Not enough dated measurements to estimate a trend."}${bridgeCount?` ${bridgeCount} synthetic points are used only for the gap-coverage check (actual max gap ${actualGap} days; covered gap ${coveredGap} days); they are excluded from estimation and uncertainty.`:""}`);
- }
- const d1Counts=d1.counts,d2Counts=d2.counts,d1Name="Steady-weight",d2Name="Model",completeRows=[];
- // Plain-language rows: method names replace the internal D1/D2 labels.
- if(d1Counts)completeRows.push(`${d1Counts.completeDiaryDays} of ${d1Counts.calendarDays} days (${analyticsFormatNumber(d1Counts.completeDiaryDayPercent,1)}%)`);
- put("analyticsMaintenanceCompleteness",completeRows.length?completeRows.join(" · "):"—");
- const d1DiaryBridges=Number(d1Counts?.syntheticDiaryGapBridgeMarkers)||0,d2DiaryBridges=Number(d2Counts?.syntheticDiaryGapBridgeMarkers)||0;
- const diaryBridgeMeta=[d1DiaryBridges?`${d1Name}: ${d1DiaryBridges} synthetic gap markers (eligibility only)`:"",d2DiaryBridges?`${d2Name}: ${d2DiaryBridges} synthetic gap markers (eligibility only)`:""].filter(Boolean).join(" · ");
- put("analyticsMaintenanceCompletenessMeta",`${d1Counts?"Days you marked as fully logged in this range":"Unavailable"}${d2Counts?` · ${d2Name}: ${d2Counts.completeDiaryDays} of ${d2Counts.effectiveCalendarDays} days (${analyticsFormatNumber(d2Counts.completeDiaryDayPercent,1)}%)`:""}${diaryBridgeMeta?` · ${diaryBridgeMeta}; no diary entries or calories were added`:""}`);
- const coverageRows=[];
- if(d1Counts)coverageRows.push(`${d1Name} ${d1Counts.eligibleCompleteDays} of ${d1Counts.calendarDays} (${analyticsFormatNumber(d1Counts.eligibleDayPercent,1)}%)`);
- if(d2Counts)coverageRows.push(`${d2Name} ${d2Counts.eligibleCompleteDays} of ${d2Counts.effectiveCalendarDays} (${analyticsFormatNumber(d2Counts.eligibleDayPercent,1)}%)`);
- put("analyticsMaintenanceCoverage",coverageRows.length?coverageRows.join(" · "):"—");put("analyticsMaintenanceCoverageMeta",`${d1Counts?`${d1Name}: ${analyticsFormatDateRange(d1.observationStart,d1.observationEnd)}`:""}${d1Counts&&d2Counts?" · ":""}${d2Counts?`${d2Name}: ${analyticsFormatDateRange(d2.observationDates.calibrationStart||d2.observationDates.requestedStart,d2.observationDates.calibrationEnd||d2.observationDates.requestedEnd)}`:""}`||"Coverage unavailable until dates and records are available.");
- const d1Excluded=d1Counts?analyticsMaintenanceExclusionText(d1):"—",d2Excluded=d2Counts?analyticsMaintenanceExclusionText(d2):"—";
- put("analyticsMaintenanceExclusions",d1Counts?d1Excluded:"—");
- const review=analyticsMaintenanceReviewCounts(profileDataForAnalysis.loggingQualityEvents,start,end);
- const d1Soft=d1Counts?Number(d1Counts.softDuplicateFlaggedEligibleDays)||0:0,d2Soft=d2Counts?Number(d2Counts.softDuplicateFlaggedEligibleDays)||0:0;
- put("analyticsMaintenanceReviewMeta",`${d2Counts?`${d2Name}: ${d2Excluded} · `:""}${review.reviewedDays} dates with review acknowledgements · soft-flagged eligible days: ${d1Name} ${d1Soft}${d2Counts?`, ${d2Name} ${d2Soft}`:""}`);
- renderAnalyticsMaintenanceRangeBars(d1.readinessState==="ready"?d1.maintenanceIntake:null,d2.readinessState==="ready"?d2.baselineExpenditure:null);
- renderAnalyticsMaintenanceUnusedDays(results,profileDataForAnalysis,start,end,signature);
- const pink=isPinkProfileActive(),cycleHost=document.getElementById("analyticsMaintenanceCycleContext");
- if(cycleHost){cycleHost.classList.toggle("hidden",!pink);if(pink){
-  const summary=analyticsCycleRangeSummary(start,end,profileDataForAnalysis),cycleWeights=analyticsObservedCycleWeightData(profileDataForAnalysis,start,end),anchored=cycleWeights.cyclesWithMeasurements.reduce((sum,item)=>sum+item.points.length,0);
-  const cycleText=summary.periodStarts||cycleWeights.starts.length?`${summary.periodStarts} recorded period starts in range · ${summary.completedCycles} completed intervals · ${anchored} weight observations in completed intervals · ${cycleWeights.incompleteMeasurements} in latest incomplete interval · ${cycleWeights.unanchoredMeasurements} before first recorded start`:"No recorded period starts in this range. Cycle tracking is optional and is not required for either estimate.";
-  put("analyticsMaintenanceCycleSummary",cycleText);
- }}
+ const counts=result.counts||{},missingInputs=Array.isArray(result.profileInputsMissing)?result.profileInputsMissing:[];
+ show("analyticsMaintenanceSettingsAction",missingInputs.length>0);
+ if(result.status==="insufficient"){clear("Building your estimate","It needs at least two weigh-ins in the last two years.");setNeeds(["Weigh in most mornings","Log what you eat and mark full days Complete"]);show("analyticsMaintenanceSettingsAction",missingInputs.length>0);return}
+ const ready=result.status==="ready";
+ put("analyticsMaintenanceValue",ready?analyticsMaintenanceKcalText(result.kcalPerDay):"—");
+ put("analyticsMaintenanceState",ready?(result.predictionCheck?.misfit?"Ready · range widened":"Ready"):"Building your estimate");
+ put("analyticsMaintenanceInterval",ready?`95% range ${analyticsFormatNumber(Math.round(result.lower95/10)*10)}–${analyticsFormatNumber(Math.round(result.upper95/10)*10)} kcal/day`:`The range is still ±${analyticsFormatNumber(Math.round(result.halfWidth95/10)*10)} kcal; it shows once it is within ±${result.showHalfWidth95Kcal}.`);
+ setNeeds(ready?[]:analyticsMaintenanceNeedsText(result));
+ renderAnalyticsMaintenanceRangeBar(result);renderAnalyticsMaintenanceHistory(result,start);
+ const used=counts.days||0,left=(counts.excluded||0)+(counts.integrity||0);
+ put("analyticsMaintenanceDays",`${counts.weighIns||0} weigh-ins · ${counts.complete||0} Complete, ${(counts.partial||0)+(counts.unconfirmed||0)} other logged, ${counts.none||0} unlogged${left?`, ${left} left out`:""} of ${used} days`);
+ const check=result.predictionCheck||{},unit=document.getElementById("weightChartUnit")?.value||"lb";
+ put("analyticsMaintenancePredictionNote",check.count>=MAINTENANCE_MODEL_RULES.minimumPredictionChecks&&Number.isFinite(check.rmsErrorKg)?`Recent 14-day weight predictions missed by about ${analyticsFormatNumber(kgToWeight(check.rmsErrorKg,unit),1)} ${weightUnitLabel(unit)} on average${check.inflation>1.01?`, more than the model expects, so the range is ${analyticsFormatNumber(check.inflation,1)}× wider`:", in line with the model"}.`:"The 14-day prediction check starts after about four weeks.");
 }
-
 // ---- 2.18.13: statistics helpers for the cycle relations, calories-vs-weight chart and pattern finder.
 // Pure, deterministic, local-only. Results are descriptive associations; nothing here changes records,
-// goals or the D1/D2 estimators.
+// goals or the maintenance estimator.
 function statLogGamma(x){const c=[76.18009172947146,-86.50532032941677,24.01409824083091,-1.231739572450155,.1208650973866179e-2,-.5395239384953e-5];let y=x,t=x+5.5;t-=(x+.5)*Math.log(t);let s=1.000000000190015;for(const v of c)s+=v/++y;return -t+Math.log(2.5066282746310005*s/x)}
 function statBetacf(a,b,x){const tiny=1e-30,qab=a+b,qap=a+1,qam=a-1;let c=1,d=1-qab*x/qap;if(Math.abs(d)<tiny)d=tiny;d=1/d;let h=d;for(let m=1;m<=300;m++){const m2=2*m;let aa=m*(b-m)*x/((qam+m2)*(a+m2));d=1+aa*d;if(Math.abs(d)<tiny)d=tiny;c=1+aa/c;if(Math.abs(c)<tiny)c=tiny;d=1/d;h*=d*c;aa=-(a+m)*(qab+m)*x/((a+m2)*(qap+m2));d=1+aa*d;if(Math.abs(d)<tiny)d=tiny;c=1+aa/c;if(Math.abs(c)<tiny)c=tiny;d=1/d;const del=d*c;h*=del;if(Math.abs(del-1)<3e-12)break}return h}
 function statIncBeta(a,b,x){if(x<=0)return 0;if(x>=1)return 1;const bt=Math.exp(statLogGamma(a+b)-statLogGamma(a)-statLogGamma(b)+a*Math.log(x)+b*Math.log(1-x));return x<(a+1)/(a+b+2)?bt*statBetacf(a,b,x)/a:1-bt*statBetacf(b,a,1-x)/b}
@@ -8215,10 +8148,10 @@ function renderAnalyticsCyclePhases(start,end,profileData=analyticsCurrentProfil
  const todayEst=getCycleEstimateForDate(today(),model),next=model.next;
  const forecast=`<div class="cycle-forecast"><div><div class="label">Today</div><div class="value">${todayEst?`Day ${todayEst.cycleDay}`:"—"}</div><div class="text-xs muted">${todayEst?escapeHTML(analyticsCyclePhaseGroup(todayEst))+" (estimated)":"Period later than expected"}</div></div><div><div class="label">Next period</div><div class="value">${next?formatShortDate(next.date):"—"}</div><div class="text-xs muted">${next?`Likely ${formatShortDate(next.earliest)}–${formatShortDate(next.latest)}`:""}</div></div><div><div class="label">Typical cycle</div><div class="value">${fmt(model.typicalCycleLength)} days</div><div class="text-xs muted">${escapeHTML(model.confidence)}</div></div></div>`;
  const fmtW=kg=>{const v=kgToWeight(kg,unit);return Math.abs(v)<.05?`0 ${unit}`:`${v>0?"+":"−"}${analyticsFormatNumber(Math.abs(v),1)} ${unit}`};
- const rows=groups.map(g=>{const cal=g.calories.length?`${fmtWhole(statMean(g.calories))} kcal<small>${g.calories.length} d</small>`:"—",w=g.weight.length?`${fmtW(statMean(g.weight))}<small>${g.weight.length} d</small>`:"—",s=g.loggedDays?`${Math.round(g.symptomDays/g.loggedDays*100)}%<small>${g.loggedDays} d</small>`:"—";return `<div class="cycle-phase-row" data-phase="${escapeHTML(g.name)}"><span class="cycle-phase-name"><i style="background:${g.color}"></i>${escapeHTML(g.name)}</span><span>${cal}</span><span>${w}</span><span>${s}</span></div>`}).join("");
+ const rows=groups.map(g=>{const cal=g.calories.length?`${fmtWhole(analyticsCentre(g.calories))} kcal<small>${g.calories.length} d</small>`:"—",w=g.weight.length?`${fmtW(analyticsCentre(g.weight))}<small>${g.weight.length} d</small>`:"—",s=g.loggedDays?`${Math.round(g.symptomDays/g.loggedDays*100)}%<small>${g.loggedDays} d</small>`:"—";return `<div class="cycle-phase-row" data-phase="${escapeHTML(g.name)}"><span class="cycle-phase-name"><i style="background:${g.color}"></i>${escapeHTML(g.name)}</span><span>${cal}</span><span>${w}</span><span>${s}</span></div>`}).join("");
  const excluded=model.excludedIntervals?` ${model.excludedIntervals} interval${model.excludedIntervals===1?"":"s"} longer than ${CYCLE_MISSED_LOG_RATIO}× your typical cycle ${model.excludedIntervals===1?"looks":"look"} like a missed period log and ${model.excludedIntervals===1?"is":"are"} left out.`:"";
  host.innerHTML=`${forecast}${analyticsCyclePhaseStripMarkup(model.typicalCycleLength,model,todayEst&&todayEst.isProjected?todayEst.cycleDay:null)}<div class="cycle-phase-legend">${CYCLE_PHASE_GROUPS.map(g=>`<span><i style="background:${g.color}"></i>${escapeHTML(g.name)}</span>`).join("")}</div>
- <div class="cycle-phase-table" role="table" aria-label="Averages by cycle phase"><div class="cycle-phase-row cycle-phase-head"><span>Phase</span><span>Calories</span><span>Weight vs trend</span><span>Symptom days</span></div>${rows}</div>${analyticsCycleRatingsMarkup(groups)}
+ <div class="cycle-phase-table" role="table" aria-label="${analyticsUseMedian?"Medians":"Averages"} by cycle phase"><div class="cycle-phase-row cycle-phase-head"><span>Phase</span><span>Calories</span><span>Weight vs trend</span><span>Symptom days</span></div>${rows}</div>${analyticsCycleRatingsMarkup(groups)}
 `;
  const phasesNote=document.getElementById("analyticsCyclePhasesNote");if(phasesNote)phasesNote.textContent=`${model.detail}${excluded} Phases are placed on completed cycles only. Ovulation is estimated ${model.lutealDays} days before the next period: the luteal phase is the steadier part of the cycle (mean 12.4 days across 612,613 tracked cycles; older hormone studies found about 14). Late luteal is the 5 days before a period, the window used to diagnose PMS. Menstrual days use your usual logged bleeding length (${model.bleedingDays} days). Weight vs trend compares each weigh-in with the median of weigh-ins within ±14 days, so dieting trends are removed but water shifts remain. These are estimates for awareness, not for contraception or diagnosis. Sources: Settings › Sources. Hunger and energy come from the daily check-in, rated against your own usual; each bar splits the rated days in a phase, and a phase needs 3 rated days.`;
 }
@@ -8231,18 +8164,25 @@ function analyticsWeeklyEnergyPairs(start,end,profileData=analyticsCurrentProfil
  const dates=[...cal.keys(),...weights.map(w=>w.date)].sort();if(!dates.length)return [];
  const first=new Date(dates[0]+"T12:00:00");first.setDate(first.getDate()-((first.getDay()+6)%7));
  const weeks=[];for(let ws=dateString(first);ws<=dates[dates.length-1];ws=addIsoDays(ws,7)){const we=addIsoDays(ws,6),c=[...cal.entries()].filter(([d,v])=>d>=ws&&d<=we&&v>0).map(([,v])=>v),w=weights.filter(p=>p.date>=ws&&p.date<=we).map(p=>p.kg);weeks.push({start:ws,calories:c.length>=4?statMean(c):null,foodDays:c.length,kg:w.length>=2?statMean(w):null})}
- const pairs=[];for(let i=0;i+1<weeks.length;i++){const a=weeks[i],b=weeks[i+1];if(a.calories!==null&&a.kg!==null&&b.kg!==null)pairs.push({week:a.start,calories:a.calories,changeKg:b.kg-a.kg,foodDays:a.foodDays})}
+ // The change between two weekly mean weights is driven by every day from the first week to the second, most by
+ // the days around the boundary: day k of the pair counts (k+1) in week one and (13-k) in week two. Weighting the
+ // logged calories the same way makes each dot's calories match its weight change, so the fit no longer depends
+ // on how days fall into Monday weeks.
+ const pairs=[];for(let i=0;i+1<weeks.length;i++){const a=weeks[i],b=weeks[i+1];if(a.calories===null||a.kg===null||b.kg===null)continue;
+  let sw=0,sc=0;for(let k=0;k<13;k++){const v=cal.get(addIsoDays(a.start,k));if(v>0){const wt=k<7?k+1:13-k;sw+=wt;sc+=wt*v}}
+  pairs.push({week:a.start,calories:sc/sw,changeKg:b.kg-a.kg,foodDays:a.foodDays})}
  return pairs;
 }
 const KCAL_PER_KG_TISSUE=7700;
 // 2.18.29: the calorie level where the weekly fit crosses zero change ("break-even"), with an 80%
-// range from Sen's slope interval, and how often weeks on each side lost or gained. Descriptive only;
-// the D1/D2 maintenance estimators are separate and unchanged.
+// range: the break-evens of every slope in Sen's 80% slope interval (so it always contains the estimate;
+// none when that interval reaches zero), and how often weeks on each side lost or gained. Descriptive only;
+// the maintenance estimator is separate and unchanged.
 function analyticsEnergyBreakEven(pairs,unit){
  const pts=pairs.map(p=>({x:p.calories,y:kgToWeight(p.changeKg,unit)})),fit=analyticsTheilSenWithInterval(pts);if(!fit||!(fit.slope>0))return null;
  const cross=s=>{if(!(s>0))return null;const b=medianValue(pts.map(p=>p.y-s*p.x));return -b/s};
  const x=cross(fit.slope),xs=pts.map(p=>p.x),min=Math.min(...xs),max=Math.max(...xs);if(x===null||x<min-150||x>max+150)return null;
- const a=cross(fit.lo),b=cross(fit.hi),range=a!==null&&b!==null?[Math.min(a,b),Math.max(a,b)]:null;
+ let range=null;if(fit.lo>0){const c=[x];for(let k=0;k<=40;k++)c.push(cross(fit.lo+(fit.hi-fit.lo)*k/40));range=[Math.min(...c),Math.max(...c)]}
  const below=pts.filter(p=>p.x<x),above=pts.filter(p=>p.x>=x);
  return {x,range,below:{n:below.length,lost:below.filter(p=>p.y<0).length},above:{n:above.length,gained:above.filter(p=>p.y>0).length}};
 }
@@ -8266,68 +8206,165 @@ function renderAnalyticsEnergyScatter(start,end,profileData=analyticsCurrentProf
  const host=document.getElementById("analyticsEnergyScatter"),note=document.getElementById("analyticsEnergyScatterNote");if(!host)return;
  const unit=document.getElementById("weightChartUnit")?.value||"lb",pairs=analyticsWeeklyEnergyPairs(start,end,profileData);
  const summary=document.getElementById("analyticsEnergyScatterSummary");if(summary)summary.innerHTML="";
- if(pairs.length<4){host.innerHTML=`<div class="analytics-empty-state">Needs at least 4 weeks with 4+ food-logged days and 2+ weigh-ins in the week and the week after (${pairs.length}/4 so far). Try a longer date range.</div>`;if(note)note.textContent="";return}
+ if(pairs.length<4){host.innerHTML=`<div class="analytics-empty-state">Needs at least 4 weeks with 4+ food-logged days and 2+ weigh-ins in the week and the week after (${pairs.length}/4 so far). Try a longer date range.</div>`;if(note)note.textContent="Each dot is one week: your average daily calories that week against how much your average weight changed the next week. Where the blue trend line crosses zero is your estimated break-even intake. Green dots lost weight, amber gained; darker dots are more recent. Needs at least 4 weeks with enough logged days and weigh-ins.";return}
  host.innerHTML=analyticsEnergyScatterSvg(pairs,unit);
  const xs=pairs.map(p=>p.calories),ys=pairs.map(p=>kgToWeight(p.changeKg,unit)),fit=statTheilSen(xs,ys),sp=statSpearman(xs,ys),per100=fit?fit.slope*100:null,ref=kgToWeight(700/KCAL_PER_KG_TISSUE,unit);
  const be=analyticsEnergyBreakEven(pairs,unit),round10=v=>fmtWhole(Math.round(v/10)*10);
  if(summary)summary.innerHTML=be?`<strong>Break-even ≈ ${round10(be.x)} kcal/day</strong>${be.range?` · likely ${round10(be.range[0])}–${round10(be.range[1])}`:" · range unclear"}`:(fit&&fit.slope>0?"No clear break-even inside the calories you've logged.":"No clear relationship yet between calories and next-week weight.");
- if(note)note.textContent=`Each dot is one week: average calories per logged day against how much your average weight changed by the next week (darker is more recent; green lost, amber gained). Break-even is where the blue Theil–Sen line crosses zero change; the grey band is an 80% range from Sen's slope interval. ${pairs.length} weeks. ${per100!==null?`Each extra 100 kcal/day went with ${per100>=0?"+":"−"}${analyticsFormatNumber(Math.abs(per100),2)} ${unit}/week (blue line); the 7,700 kcal/kg rule of thumb predicts about +${analyticsFormatNumber(ref,2)} ${unit}/week (dashed grey). That rule is a simplification: early changes and leaner bodies shift more water and lean tissue, so real weight often moves more per calorie.`:""}${sp?` Rank correlation ρ = ${analyticsFormatNumber(sp.rho,2)}${sp.p<.05?" (unlikely to be chance, p "+(sp.p<.001?"< 0.001":"= "+analyticsFormatNumber(sp.p,3))+")":" (could be chance)"}.`:""} Logging gaps, water and timing add noise; this is a description, not a maintenance estimate.`;
+ if(note)note.textContent=`Each dot is one week: calories per logged day (weighted toward the days that drive the change) against how much your average weight changed by the next week (darker is more recent; green lost, amber gained). Break-even is where the blue Theil–Sen line crosses zero change; the grey band is an 80% range from Sen's slope interval. ${pairs.length} weeks. ${per100!==null?`Each extra 100 kcal/day went with ${per100>=0?"+":"−"}${analyticsFormatNumber(Math.abs(per100),2)} ${unit}/week (blue line); the 7,700 kcal/kg rule of thumb predicts about +${analyticsFormatNumber(ref,2)} ${unit}/week (dashed grey). That rule is a simplification: early changes and leaner bodies shift more water and lean tissue, so real weight often moves more per calorie.`:""}${sp?` Rank correlation ρ = ${analyticsFormatNumber(sp.rho,2)}${sp.p<.05?" (unlikely to be chance, p "+(sp.p<.001?"< 0.001":"= "+analyticsFormatNumber(sp.p,3))+")":" (could be chance)"}.`:""} Logging gaps, water and timing add noise; this is a description, not a maintenance estimate.`;
  attachAnalyticsChartInteractions(host);
 }
 
-// ---- Pattern finder: runs a fixed set of pre-specified tests on the selected range and reports only
-// those that survive Benjamini–Hochberg false-discovery-rate control at 5%.
+// ---- Pattern finder (2.18.57): a fixed set of pre-specified checks on the selected range. Only results
+// that survive Benjamini–Hochberg false-discovery-rate control at 5% across every check run are shown,
+// sorted by how large the effect is. Checks look for things a chart doesn't already show: what drives
+// the next day (sleep, steps, sodium, protein), which weekday and which foods go with over-goal days, and
+// whether the pace of weight change shifted. They describe associations in the logs, not causes. Days are
+// treated as independent, so effects that span several days (holidays, illness) can still slip through.
+// Validated on synthetic data in tests/test-analytics-patterns.py (null rejection rate and power).
+const ANALYTICS_PATTERNS_SEEN_KEY="macrotrack_device_analytics_patterns_seen_v1";
+// One-sided Fisher exact test: P(X >= a) for a 2×2 table [[a,b],[c,d]] with fixed margins.
+function statFisherUpperP(a,b,c,d){
+ const r1=a+b,c1=a+c,n=a+b+c+d,lg=statLogGamma,logC=(N,k)=>lg(N+1)-lg(k+1)-lg(N-k+1),den=logC(n,c1),hi=Math.min(r1,c1);let sum=0;
+ for(let x=a;x<=hi;x++){if(c1-x<0||c1-x>n-r1)continue;sum+=Math.exp(logC(r1,x)+logC(n-r1,c1-x)-den)}return Math.min(1,sum);
+}
+// Two-sided Fisher exact test (sums tables no more likely than the observed one).
+function statFisherTwoSidedP(a,b,c,d){
+ const r1=a+b,c1=a+c,n=a+b+c+d,lg=statLogGamma,logC=(N,k)=>lg(N+1)-lg(k+1)-lg(N-k+1),den=logC(n,c1),pr=x=>Math.exp(logC(r1,x)+logC(n-r1,c1-x)-den),obs=pr(a);
+ let sum=0;for(let x=Math.max(0,c1-(n-r1));x<=Math.min(r1,c1);x++){const v=pr(x);if(v<=obs*(1+1e-7))sum+=v}return Math.min(1,sum);
+}
+// Ordinary least squares slope with its standard error.
+function statOlsSlope(x,y){
+ const n=x.length;if(n<3)return null;const mx=statMean(x),my=statMean(y);let sxx=0,sxy=0;for(let i=0;i<n;i++){sxx+=(x[i]-mx)**2;sxy+=(x[i]-mx)*(y[i]-my)}if(!(sxx>0))return null;
+ const slope=sxy/sxx,b=my-slope*mx;let sse=0;for(let i=0;i<n;i++)sse+=(y[i]-b-slope*x[i])**2;return {slope,se:Math.sqrt(sse/(n-2)/sxx),df:n-2};
+}
+// Welch's effect size: the difference in units of the pooled standard deviation (for sorting findings).
+function analyticsPatternWelchSize(w,a,b){const sd=Math.sqrt((statVar(a)+statVar(b))/2);return sd>0?Math.abs(w.diff)/sd:0}
 function analyticsDetectPatterns(start,end,profileData=analyticsCurrentProfileData()){
- const tests=[],skipped=[],unit=document.getElementById("weightChartUnit")?.value||"lb",inRange=d=>validIsoDate(d)&&(!start||d>=start)&&(!end||d<=end),fmtP=p=>p<.001?"p < 0.001":`p = ${analyticsFormatNumber(p,3)}`,ci=(r,f)=>`95% CI ${f(r.lo)} to ${f(r.hi)}`;
- const signed=(v,d=0)=>`${v>=0?"+":"−"}${analyticsFormatNumber(Math.abs(v),d)}`;
- const cal=new Map();for(const f of profileData.foods||[])if(inRange(f?.date))cal.set(f.date,(cal.get(f.date)||0)+(Number(f.calories)||0));
- const days=[...cal.entries()].filter(([,v])=>v>0);
- // 1. Intake vs weight change.
- const pairs=analyticsWeeklyEnergyPairs(start,end,profileData),sp=pairs.length>=6?statSpearman(pairs.map(p=>p.calories),pairs.map(p=>p.changeKg)):null;
- if(sp)tests.push({key:"energy",area:"weight",p:sp.p,title:sp.rho>0?"Higher-calorie weeks are followed by weight gain":"Higher-calorie weeks are followed by weight loss",detail:`Rank correlation ρ = ${analyticsFormatNumber(sp.rho,2)} across ${pairs.length} weeks (${fmtP(sp.p)}).`});else skipped.push("calories vs weight change (needs 6 paired weeks)");
- // 2. Weekend vs weekday intake.
- const dow=d=>new Date(d+"T12:00:00").getDay(),we=days.filter(([d])=>dow(d)===0||dow(d)===6).map(([,v])=>v),wd=days.filter(([d])=>dow(d)>0&&dow(d)<6).map(([,v])=>v),ww=we.length>=6&&wd.length>=10?statWelch(we,wd):null;
- if(ww)tests.push({key:"weekend",area:"nutrition",p:ww.p,title:ww.diff>0?"You eat more on weekends":"You eat less on weekends",detail:`${signed(ww.diff)} kcal/day on Saturdays and Sundays vs weekdays (${ci(ww,v=>signed(v))}, ${fmtP(ww.p)}).`});else skipped.push("weekend vs weekday intake");
- // 3. Workout vs rest days.
- const wdays=new Set((profileData.workoutEntries||[]).map(w=>w?.date).filter(inRange)),on=days.filter(([d])=>wdays.has(d)).map(([,v])=>v),off=days.filter(([d])=>!wdays.has(d)).map(([,v])=>v),wo=on.length>=5&&off.length>=5?statWelch(on,off):null;
- if(wo)tests.push({key:"workout",area:"training",p:wo.p,title:wo.diff>0?"You eat more on workout days":"You eat less on workout days",detail:`${signed(wo.diff)} kcal/day on workout days vs rest days (${ci(wo,v=>signed(v))}, ${fmtP(wo.p)}).`});else skipped.push("workout vs rest-day intake");
- // 4. Weight trend.
- const weights=analyticsUniqueWeightMeasurements(profileData.weightEntries).filter(w=>inRange(w.date)),mk=statMannKendall(weights.map(w=>w.kg));
- if(mk){const ts=statTheilSen(weights.map(w=>dayDifference(weights[0].date,w.date)),weights.map(w=>w.kg)),perWeek=ts?kgToWeight(ts.slope*7,unit):0;tests.push({key:"trend",area:"weight",p:mk.p,title:perWeek<0?"Your weight is trending down":"Your weight is trending up",detail:`About ${signed(perWeek,2)} ${unit}/week across ${weights.length} weigh-ins (Mann–Kendall trend test, ${fmtP(mk.p)}).`})}else skipped.push("weight trend (needs 8 weigh-ins)");
- // 5. Cycle relations (completed cycles only).
+ const tests=[],skipped=[],unit=document.getElementById("weightChartUnit")?.value||"lb",inRange=d=>validIsoDate(d)&&(!start||d>=start)&&(!end||d<=end);
+ const fmtP=p=>p<.001?"p < 0.001":`p = ${analyticsFormatNumber(p,3)}`,kcal=v=>`${fmtWhole(Math.abs(Math.round(v/10)*10))} kcal`,pct=(k,n)=>`${k} of ${n}`;
+ const wt=kg=>`${analyticsFormatNumber(Math.abs(kgToWeight(kg,unit)),1)} ${unit}`,signedWt=kg=>`${kg>=0?"+":"−"}${wt(kg)}`;
+ const ciK=w=>`95% CI ${Math.round(w.lo)} to ${Math.round(w.hi)} kcal`,welchStats=(w,label)=>`${label}: Welch's t-test, ${ciK(w)}, ${fmtP(w.p)}`;
+ // Day totals from the analytics view (counted days only).
+ const day=new Map();
+ for(const f of profileData.foods||[]){if(!inRange(f?.date))continue;const r=day.get(f.date)||{kcal:0,protein:0,sodium:0,sodiumKcal:0,names:new Map()};const k=Math.max(0,Number(f.calories)||0);r.kcal+=k;r.protein+=Math.max(0,Number(f.protein)||0);const na=Math.max(0,Number(f.sodium)||0);if(na>0){r.sodium+=na;r.sodiumKcal+=k}const name=String(f.name||"").trim();if(name){const key=name.toLowerCase(),e=r.names.get(key)||{name,kcal:0};e.kcal+=k;r.names.set(key,e)}day.set(f.date,r)}
+ const days=[...day.entries()].filter(([,r])=>r.kcal>0),calOf=d=>day.get(d)?.kcal>0?day.get(d).kcal:null;
+ const activityOn=typeof activityTrackingEnabled!=="function"||activityTrackingEnabled();
+ const activity=new Map(),ratings=new Map();
+ if(activityOn){
+  for(const row of (Array.isArray(profileData.dailyActivity)?profileData.dailyActivity:(typeof loadDailyActivity==="function"?loadDailyActivity():[])))if(row?.kind==="day"&&inRange(row.date))activity.set(row.date,row);
+  for(const row of (Array.isArray(profileData.dailyRatings)?profileData.dailyRatings:(typeof loadDailyRatings==="function"?loadDailyRatings():[])))if(inRange(row?.date))ratings.set(row.date,row);
+ }
+ const goalKcal=Number(profileData.calorieGoal??(typeof goals!=="undefined"?goals?.calories:0))||0;
+ const higherHunger=d=>ratings.get(d)?.hunger==="higher";
+ // Compares how often hunger was rated "Higher" in two groups of dates (two-sided Fisher exact test).
+ const hungerSplit=(key,area,yes,no,need,title,detail,skip)=>{
+  const a=yes.filter(d=>ratings.get(d)?.hunger),b=no.filter(d=>ratings.get(d)?.hunger);
+  if(a.length<need||b.length<need){skipped.push(skip);return}
+  const ka=a.filter(higherHunger).length,kb=b.filter(higherHunger).length,p=statFisherTwoSidedP(ka,a.length-ka,kb,b.length-kb),pa=ka/a.length,pb=kb/b.length;
+  tests.push({key,area,p,size:Math.abs(2*Math.asin(Math.sqrt(pa))-2*Math.asin(Math.sqrt(pb))),title:title(pa>pb),detail:detail(ka,a.length,kb,b.length),stats:`Fisher's exact test, ${fmtP(p)}`});
+ };
+ // 1. Sleep → same-day eating (sleep is logged against the day that follows the night).
+ const sleepDays=days.filter(([d])=>Number.isFinite(activity.get(d)?.sleepHours)),shortCal=sleepDays.filter(([d])=>activity.get(d).sleepHours<ACTIVITY_SHORT_SLEEP_HOURS).map(([,r])=>r.kcal),okCal=sleepDays.filter(([d])=>activity.get(d).sleepHours>=ACTIVITY_SHORT_SLEEP_HOURS).map(([,r])=>r.kcal);
+ const sw=shortCal.length>=5&&okCal.length>=5?statWelch(shortCal,okCal):null;
+ if(sw)tests.push({key:"sleepCalories",area:"training",p:sw.p,size:analyticsPatternWelchSize(sw,shortCal,okCal),title:sw.diff>0?`Short nights cost you about ${kcal(sw.diff)} the next day`:`You eat about ${kcal(sw.diff)} less after short nights`,detail:`After under ${ACTIVITY_SHORT_SLEEP_HOURS} h of sleep (${shortCal.length} days) vs ${ACTIVITY_SHORT_SLEEP_HOURS} h or more (${okCal.length} days).`,stats:welchStats(sw,"Calories after short vs longer nights")});
+ else skipped.push(`sleep vs eating (needs 5 food-logged days after short nights and after ${ACTIVITY_SHORT_SLEEP_HOURS} h+)`);
+ // 2. Sleep and steps → hunger.
+ const sleepDates=[...activity.values()].filter(r=>Number.isFinite(r.sleepHours)).map(r=>r.date);
+ hungerSplit("sleepHunger","training",sleepDates.filter(d=>activity.get(d).sleepHours<ACTIVITY_SHORT_SLEEP_HOURS),sleepDates.filter(d=>activity.get(d).sleepHours>=ACTIVITY_SHORT_SLEEP_HOURS),5,
+  more=>more?"You feel hungrier after short nights":"You feel less hungry after short nights",(ka,na,kb,nb)=>`Hunger rated Higher on ${pct(ka,na)} days after under ${ACTIVITY_SHORT_SLEEP_HOURS} h vs ${pct(kb,nb)} after longer nights.`,"sleep vs hunger (needs 5 hunger ratings after short and longer nights)");
+ const stepDates=[...activity.values()].filter(r=>Number.isFinite(r.steps)&&ratings.get(r.date)?.hunger).map(r=>r.date),stepMid=stepDates.length?medianValue(stepDates.map(d=>activity.get(d).steps)):0;
+ hungerSplit("stepsHunger","training",stepDates.filter(d=>activity.get(d).steps>stepMid),stepDates.filter(d=>activity.get(d).steps<=stepMid),6,
+  more=>more?"Active days make you hungrier":"Active days come with less hunger",(ka,na,kb,nb)=>`Hunger rated Higher on ${pct(ka,na)} days above ${analyticsCompactNumber(stepMid)} steps vs ${pct(kb,nb)} below.`,"steps vs hunger (needs 12 days with steps and a hunger rating)");
+ // 3. Sodium → next-morning weight relative to its ±14-day trend.
+ const dev=new Map(analyticsWeightDetrended(profileData).map(w=>[w.date,w.deviationKg])),naPairs=[];
+ for(const [d,r] of days){const next=addIsoDays(d,1);if(r.sodiumKcal>=.8*r.kcal&&dev.has(next)&&inRange(next))naPairs.push({mg:r.sodium*r.kcal/r.sodiumKcal,dev:dev.get(next)})}
+ const naMid=naPairs.length?medianValue(naPairs.map(p=>p.mg)):0,naHi=naPairs.filter(p=>p.mg>naMid).map(p=>p.dev),naLo=naPairs.filter(p=>p.mg<=naMid).map(p=>p.dev),nw=naHi.length>=6&&naLo.length>=6?statWelch(naHi,naLo):null;
+ if(nw)tests.push({key:"sodiumWeight",area:"weight",p:nw.p,size:analyticsPatternWelchSize(nw,naHi,naLo),title:nw.diff>0?`Salty days add about ${wt(nw.diff)} to the next weigh-in`:"Your weight is lower the morning after salty days",detail:`Next-morning weight vs trend after days above ${fmtWhole(Math.round(naMid/50)*50)} mg sodium.${nw.diff>0?" That's water, not fat.":""}`,stats:`Next-morning weight vs its ±14-day median, high- vs low-sodium days: ${signedWt(nw.diff)}, Welch's t-test, ${fmtP(nw.p)}`});
+ else skipped.push("sodium vs next-morning weight (needs 12 days with sodium logged and a weigh-in the next morning)");
+ // 4. Protein share → hunger.
+ const protDates=days.filter(([d,r])=>r.protein>0&&ratings.get(d)?.hunger).map(([d])=>d),share=d=>day.get(d).protein*4/day.get(d).kcal,protMid=protDates.length?medianValue(protDates.map(share)):0;
+ hungerSplit("proteinHunger","nutrition",protDates.filter(d=>share(d)>protMid),protDates.filter(d=>share(d)<=protMid),6,
+  more=>more?"Higher-protein days come with more hunger":"Higher-protein days keep you fuller",(ka,na,kb,nb)=>`Hunger rated Higher on ${pct(ka,na)} days above ${Math.round(protMid*100)}% of calories from protein vs ${pct(kb,nb)} below.`,"protein vs hunger (needs 12 food-logged days with a hunger rating)");
+ // 5. Foods that go with over-goal days (one-sided: does the food appear more often on them?).
+ if(goalKcal>0){
+  const over=new Set(days.filter(([,r])=>r.kcal>goalKcal).map(([d])=>d)),nOver=over.size,nRest=days.length-nOver;
+  if(nOver>=5&&nRest>=5){
+   const seen=new Map();for(const [d,r] of days)for(const [key,e] of r.names){const s=seen.get(key)||{name:e.name,dates:[],kcal:0};s.dates.push(d);s.kcal+=e.kcal;seen.set(key,s)}
+   const candidates=[...seen.values()].filter(s=>s.dates.length>=4&&s.dates.length<=.8*days.length).sort((a,b)=>b.dates.length-a.dates.length||a.name.localeCompare(b.name)).slice(0,8);
+   for(const s of candidates){const a=s.dates.filter(d=>over.has(d)).length,c=s.dates.length-a,p=statFisherUpperP(a,nOver-a,c,nRest-c);
+    tests.push({key:`overGoalFood:${s.name.toLowerCase()}`,area:"nutrition",p,size:Math.abs(2*Math.asin(Math.sqrt(a/nOver))-2*Math.asin(Math.sqrt(c/nRest))),title:`${s.name} often comes with over-goal days`,detail:`On ${pct(a,nOver)} days over your ${fmtWhole(goalKcal)} kcal goal vs ${pct(c,nRest)} other days; about ${kcal(s.kcal/s.dates.length)} each time.`,stats:`${s.name}: one-sided Fisher's exact test, ${fmtP(p)}`})}
+   if(!candidates.length)skipped.push("foods on over-goal days (needs a food logged on 4+ days)");
+  }else skipped.push("foods on over-goal days (needs 5 days over and 5 under your calorie goal)");
+ }
+ // 6. Weekend and single weekdays vs the rest of the week.
+ const dow=d=>new Date(d+"T12:00:00").getDay(),we=days.filter(([d])=>dow(d)===0||dow(d)===6).map(([,r])=>r.kcal),wd=days.filter(([d])=>dow(d)>0&&dow(d)<6).map(([,r])=>r.kcal),ww=we.length>=6&&wd.length>=10?statWelch(we,wd):null;
+ if(ww)tests.push({key:"weekend",area:"nutrition",p:ww.p,diff:ww.diff,size:analyticsPatternWelchSize(ww,we,wd),title:ww.diff>0?`Weekends add about ${kcal(ww.diff)} a day`:`You eat about ${kcal(ww.diff)} a day less on weekends`,detail:`Saturdays and Sundays (${we.length} days) vs weekdays (${wd.length} days).`,stats:welchStats(ww,"Weekend vs weekday calories")});else skipped.push("weekend vs weekday eating (needs 6 weekend and 10 weekday days)");
+ const dayNames=["Sundays","Mondays","Tuesdays","Wednesdays","Thursdays","Fridays","Saturdays"];
+ for(let k=0;k<7;k++){const a=days.filter(([d])=>dow(d)===k).map(([,r])=>r.kcal),b=days.filter(([d])=>dow(d)!==k).map(([,r])=>r.kcal);if(a.length<4||b.length<10)continue;const w=statWelch(a,b);if(!w)continue;
+  const overN=goalKcal>0?a.filter(v=>v>goalKcal).length:null;
+  tests.push({key:`weekday:${k}`,area:"nutrition",p:w.p,size:analyticsPatternWelchSize(w,a,b),weekday:k,diff:w.diff,title:w.diff>0?`${dayNames[k]} are your biggest day, about ${kcal(w.diff)} over the rest`:`${dayNames[k]} are your lightest day, about ${kcal(w.diff)} under the rest`,detail:overN!==null?`Over your calorie goal on ${pct(overN,a.length)} ${dayNames[k]} in this date range.`:`${a.length} ${dayNames[k]} vs ${b.length} other days.`,stats:welchStats(w,`${dayNames[k]} vs other days`)})}
+ // 7. Workout vs rest days.
+ const wdays=new Set((profileData.workoutEntries||[]).map(w=>w?.date).filter(inRange)),on=days.filter(([d])=>wdays.has(d)).map(([,r])=>r.kcal),off=days.filter(([d])=>!wdays.has(d)).map(([,r])=>r.kcal),wo=on.length>=5&&off.length>=5?statWelch(on,off):null;
+ if(wo)tests.push({key:"workout",area:"training",p:wo.p,size:analyticsPatternWelchSize(wo,on,off),title:wo.diff>0?`You eat about ${kcal(wo.diff)} more on workout days`:`You eat about ${kcal(wo.diff)} less on workout days`,detail:`${on.length} workout days vs ${off.length} rest days.`,stats:welchStats(wo,"Workout vs rest-day calories")});else skipped.push("workout vs rest-day eating (needs 5 of each)");
+ // 8. Change of pace: weekly-mean weight slope in the first vs second half of the range's weeks.
+ const weights=analyticsUniqueWeightMeasurements(profileData.weightEntries).filter(w=>inRange(w.date)),byWeek=new Map();
+ for(const w of weights){const dt=new Date(w.date+"T12:00:00");dt.setDate(dt.getDate()-((dt.getDay()+6)%7));const ws=dateString(dt);if(!byWeek.has(ws))byWeek.set(ws,[]);byWeek.get(ws).push(w.kg)}
+ const weeks=[...byWeek.entries()].filter(([,v])=>v.length>=2).sort((a,b)=>a[0].localeCompare(b[0])).map(([ws,v])=>({ws,kg:statMean(v)}));
+ if(weeks.length>=8){
+  const half=Math.floor(weeks.length/2),fit=part=>statOlsSlope(part.map(w=>dayDifference(weeks[0].ws,w.ws)/7),part.map(w=>w.kg)),a=fit(weeks.slice(0,half)),b=fit(weeks.slice(half));
+  if(a&&b&&(a.se>0||b.se>0)){
+   const va=a.se**2,vb=b.se**2,df=(va+vb)**2/(va*va/a.df+vb*vb/b.df),t=(b.slope-a.slope)/Math.sqrt(va+vb),p=statTwoSidedTP(t,df),r1=kgToWeight(a.slope,unit),r2=kgToWeight(b.slope,unit),since=weeks[half].ws;
+   const rate=v=>`${v>=0?"+":"−"}${analyticsFormatNumber(Math.abs(v),1)}`,title=r1<0&&r2<0?(r2>r1?"Your weight loss has slowed":"Your weight loss has sped up"):r1>0&&r2>0?(r2<r1?"Your weight gain has slowed":"Your weight gain has sped up"):r1<0?"Your weight loss has stalled or reversed":"Your weight gain has stalled or reversed";
+   tests.push({key:"pace",area:"weight",p,size:Math.abs(t)/Math.sqrt(weeks.length),title,detail:`${rate(r1)} → ${rate(r2)} ${unit}/week since ${formatShortDate(since)}.`,stats:`Weekly average weight, slope before vs since ${formatShortDate(since)} (${weeks.length} weeks): t-test, ${fmtP(p)}`});
+  }
+ }else skipped.push(`change of pace (needs 8 weeks with 2+ weigh-ins; ${weeks.length} so far)`);
+ // 9. Cycle relations (completed cycles only).
  if(isPinkProfileActive()){
   const {model,groups}=analyticsCyclePhaseRelations(start,end,profileData),g=n=>groups.find(x=>x.name===n);
   if(model.completedCycles>=2){
    const lut=[...g("Luteal").calories,...g("Late luteal").calories],fol=g("Follicular").calories,lc=lut.length>=5&&fol.length>=5?statWelch(lut,fol):null;
-   if(lc)tests.push({key:"cycleCalories",area:"cycle",p:lc.p,title:lc.diff>0?"You eat more in the luteal phase":"You eat less in the luteal phase",detail:`${signed(lc.diff)} kcal/day in the luteal vs follicular phase (${ci(lc,v=>signed(v))}, ${fmtP(lc.p)}). A 2025 meta-analysis found about 170 kcal/day more in the luteal phase on average.`});else skipped.push("luteal vs follicular intake");
+   if(lc)tests.push({key:"cycleCalories",area:"cycle",p:lc.p,size:analyticsPatternWelchSize(lc,lut,fol),title:lc.diff>0?`You eat about ${kcal(lc.diff)} more in the luteal phase`:`You eat about ${kcal(lc.diff)} less in the luteal phase`,detail:"Luteal vs follicular days. Studies find about 170 kcal more on average, so this is common.",stats:welchStats(lc,"Luteal vs follicular calories")});else skipped.push("luteal vs follicular eating");
    const peri=[...g("Late luteal").weight,...g("Menstrual").weight],rest=[...g("Follicular").weight,...g("Ovulatory window").weight],lw=peri.length>=5&&rest.length>=5?statWelch(peri,rest):null;
-   if(lw)tests.push({key:"cycleWeight",area:"cycle",p:lw.p,title:lw.diff>0?"Your weight rises around your period":"Your weight dips around your period",detail:`${signed(kgToWeight(lw.diff,unit),1)} ${unit} relative to trend in the 5 days before and during your period vs mid-cycle (${ci({lo:kgToWeight(lw.lo,unit),hi:kgToWeight(lw.hi,unit)},v=>signed(v,1))}, ${fmtP(lw.p)}). Self-reported fluid retention peaks on the first day of bleeding.`});else skipped.push("weight around your period");
-   const total=groups.reduce((n,x)=>n+x.loggedDays,0),names=new Set(groups.flatMap(x=>[...x.symptoms.keys()]));
-   for(const name of names){const k=groups.reduce((n,x)=>n+(x.symptoms.get(name)||0),0);if(k<4||total<10)continue;for(const x of groups){if(!x.loggedDays)continue;const c=x.symptoms.get(name)||0,p=statBinomialUpperP(c,k,x.loggedDays/total);tests.push({key:`symptom:${name}:${x.name}`,area:"cycle",p,title:`${name} cluster in the ${x.name.toLowerCase()} phase`,detail:`${c} of ${k} logged ${name.toLowerCase()} days fall in this phase, which holds ${Math.round(x.loggedDays/total*100)}% of your logged cycle days (exact binomial test, ${fmtP(p)}).`})}}
+   if(lw)tests.push({key:"cycleWeight",area:"cycle",p:lw.p,size:analyticsPatternWelchSize(lw,peri,rest),title:lw.diff>0?`Your weight runs about ${wt(lw.diff)} high around your period`:`Your weight runs about ${wt(lw.diff)} low around your period`,detail:`5 days before and during your period vs mid-cycle, relative to trend.${lw.diff>0?" Mostly water.":""}`,stats:`Weight vs trend around the period vs mid-cycle: ${signedWt(lw.diff)}, Welch's t-test, ${fmtP(lw.p)}`});else skipped.push("weight around your period");
   }else skipped.push("cycle patterns (needs 2 completed cycles)");
  }
  const q=statBenjaminiHochberg(tests.map(t=>t.p));tests.forEach((t,i)=>t.q=q[i]);
- return {tested:tests.length,findings:tests.filter(t=>t.q<.05).sort((a,b)=>a.q-b.q),skipped};
+ let findings=tests.filter(t=>t.q<.05);
+ // A weekend finding already covers a Saturday or Sunday finding in the same direction.
+ const weekend=findings.find(f=>f.key==="weekend");
+ if(weekend)findings=findings.filter(f=>!((f.weekday===0||f.weekday===6)&&Math.sign(f.diff)===Math.sign(weekend.diff)));
+ findings.sort((a,b)=>b.size-a.size||a.q-b.q);
+ return {tested:tests.length,findings,skipped,tests};
 }
+function analyticsPatternsSeen(){try{const v=JSON.parse(macroTrackIsolatedStorage.getItem(ANALYTICS_PATTERNS_SEEN_KEY)||"null");return v&&typeof v==="object"?v:null}catch{return null}}
+let analyticsPatternsBaseline=null;
 function renderAnalyticsPatterns(start,end,profileData=analyticsCurrentProfileData(),rangeInvalid=false){
  const host=document.getElementById("analyticsPatterns"),meta=document.getElementById("analyticsPatternsMeta");if(!host)return;
  if(rangeInvalid){host.innerHTML='<div class="analytics-empty-state">Choose a valid date range.</div>';return}
- const r=analyticsDetectPatterns(start,end,profileData),tabFor={weight:"weight",nutrition:"nutrition",training:"training",cycle:"cycle"};
+ const r=analyticsDetectPatterns(start,end,profileData),profileKey=String(profileData.profileId||"local");
+ // "New" marks findings not shown before this Analytics visit; the first visit marks none.
+ const stored=analyticsPatternsSeen()||{};if(!analyticsPatternsBaseline||analyticsPatternsBaseline.profile!==profileKey)analyticsPatternsBaseline={profile:profileKey,keys:Array.isArray(stored[profileKey])?new Set(stored[profileKey]):null};
+ const base=analyticsPatternsBaseline.keys,isNew=f=>!!base&&!base.has(f.key);
+ try{const all=new Set([...(Array.isArray(stored[profileKey])?stored[profileKey]:[]),...r.findings.map(f=>f.key)]);macroTrackIsolatedStorage.setItem(ANALYTICS_PATTERNS_SEEN_KEY,JSON.stringify({...stored,[profileKey]:[...all].slice(-200)}))}catch{}
  if(meta)meta.textContent=`${r.tested} checked`;
  const shown=r.findings.slice(0,6),extra=Math.max(0,shown.length-3);
- host.innerHTML=r.findings.length?shown.map((f,i)=>`<button type="button" class="analytics-pattern${i>=3?" hidden":""}" data-pattern-key="${escapeHTML(f.key)}" onclick="setAnalyticsTab('${tabFor[f.area]||"overview"}')"><span class="analytics-pattern-strength ${f.q<.01?"is-strong":""}">${f.q<.01?"Strong evidence":"Evidence"}</span><strong>${escapeHTML(f.title)}</strong><span class="text-xs muted">${escapeHTML(f.detail)}</span></button>`).join("")+(extra?`<button type="button" class="analytics-patterns-more" onclick="this.parentElement.querySelectorAll('.analytics-pattern.hidden').forEach(n=>n.classList.remove('hidden'));this.remove()">Show ${extra} more</button>`:""):`<div class="analytics-empty-state">${r.tested?"No clear patterns in this range yet. Everything checked could plausibly be chance.":"Not enough data in this range to test for patterns yet."}</div>`;
+ host.innerHTML=r.findings.length?shown.map((f,i)=>`<button type="button" class="analytics-pattern${i>=3?" hidden":""}" data-pattern-key="${escapeHTML(f.key)}" onclick="setAnalyticsTab('${f.area==="nutrition"||f.area==="weight"||f.area==="training"||f.area==="cycle"?f.area:"overview"}')"><span class="analytics-pattern-tags"><span class="analytics-pattern-strength ${f.q<.01?"is-strong":""}">${f.q<.01?"Strong evidence":"Evidence"}</span>${isNew(f)?'<span class="analytics-pattern-new">New</span>':""}</span><strong>${escapeHTML(f.title)}</strong><span class="text-xs muted">${escapeHTML(f.detail)}</span></button>`).join("")+(extra?`<button type="button" class="analytics-patterns-more" onclick="this.parentElement.querySelectorAll('.analytics-pattern.hidden').forEach(n=>n.classList.remove('hidden'));this.remove()">Show ${extra} more</button>`:"")
+  :`<div class="analytics-empty-state">${r.tested?"Nothing stands out yet: every difference checked could be chance.":"Not enough data in this date range to check for patterns yet."}${r.skipped.length?`<br><span class="text-xs muted">Next to unlock: ${escapeHTML(r.skipped[0].replace(/^(.)/,c=>c.toUpperCase()))}.</span>`:""}</div>`;
  const note=document.getElementById("analyticsPatternsNote");
- if(note)note.textContent=`Each pattern is a pre-set statistical test; only results that pass a 5% false-discovery-rate check across all ${r.tested} tests are shown. They describe associations in your logs, not causes.${r.skipped.length?` Not enough data yet for: ${r.skipped.join(", ")}.`:""}`;
+ if(note)note.textContent=`Biggest effects first. Each card is one of ${r.tested} pre-set checks; only results passing a 5% false-discovery-rate check across all of them are shown ('Strong evidence' below 1%). They are associations in your logs, not causes, and days are treated as independent.${shown.length?` Details: ${shown.map(f=>f.stats).join("; ")}.`:""}${r.skipped.length?` Not enough data yet for: ${r.skipped.join("; ")}.`:""}`;
 }
 function renderAnalyticsScreen(){
- const profileData=analyticsCurrentProfileData(),start=document.getElementById("analyticsStartDate")?.value||"",end=document.getElementById("analyticsEndDate")?.value||"";
+ // Everything here reads the analytics view (food only on counted days, see analyticsViewProfileData);
+ // The maintenance estimator gets the raw profile because it applies its own day rules.
+ const rawProfileData=analyticsCurrentProfileData(),profileData=analyticsViewProfileData(rawProfileData),start=document.getElementById("analyticsStartDate")?.value||"",end=document.getElementById("analyticsEndDate")?.value||"";
  const rangeInvalid=start&&end&&start>end,rows=rangeInvalid?[]:analyticsDailyRows(start,end,profileData);
- const summary=document.getElementById("analyticsRangeSummary");if(summary)summary.textContent=rangeInvalid?"Choose a start date before the end date.":`${rows.length} date${rows.length===1?"":"s"} with recorded activity in this profile's range.`;
+ syncAnalyticsViewSwitches();
  const profileContext=document.getElementById("analyticsProfileContext");if(profileContext)profileContext.textContent=`Showing ${profileData.profileName}'s data`;
  renderAnalyticsOverview(start,end,profileData,rangeInvalid);
  if(analyticsActiveTab==="overview")renderAnalyticsPatterns(start,end,profileData,rangeInvalid);
  if(analyticsActiveTab==="overview"){renderDateRangesPanel();renderMaintenanceEstimatedShare(start,end,rangeInvalid)}
- if(analyticsActiveTab==="overview")renderAnalyticsMaintenanceTdee(start,end,profileData,rangeInvalid);
+ if(analyticsActiveTab==="overview")renderAnalyticsMaintenance(start,end,rawProfileData,rangeInvalid);
  renderAnalyticsFoodSources(start,end,profileData,rangeInvalid);
  const compareDefs=ANALYTICS_COMPARE_SERIES;
  renderAnalyticsCompareControls();
@@ -8349,7 +8386,7 @@ function renderAnalyticsScreen(){
  const maControls=document.getElementById("weightMovingAverageControls"),maToggle=document.getElementById("weightMovingAverageToggle"),maMeta=document.getElementById("weightMovingAverageMeta");
  if(maControls)maControls.classList.toggle("hidden",analyticsWeightView!=="timeline");
  if(maToggle)maToggle.checked=analyticsWeightMovingAverage;
- const rangedWeightsForAverage=profileData.weightEntries.filter(entry=>!analyticsIsSyntheticWeightEntry(entry)&&validIsoDate(entry?.date)&&(!start||entry.date>=start)&&(!end||entry.date<=end)&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0);
+ const rangedWeightsForAverage=profileData.weightEntries.filter(entry=>entry?.isSynthetic!==true&&entry?.syntheticType!=="linear_interpolation"&&validIsoDate(entry?.date)&&(!start||entry.date>=start)&&(!end||entry.date<=end)&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0);
  if(maMeta)maMeta.textContent=rangedWeightsForAverage.length>=7?"":`Available after 7 measurements in this date range · ${rangedWeightsForAverage.length}/7 recorded`;
  const methodNote=document.getElementById("analyticsWeightMethodNote");if(methodNote)methodNote.textContent=isPinkProfileActive()?"Raw points are recorded weights. The green line is a robust local trend, not a fat-mass estimate. Cycle comparisons use completed intervals between recorded period starts; unfinished cycles remain on the timeline only.":"Raw points are recorded weights. The green line is a robust local trend, not a fat-mass estimate. Missing dates are not interpolated.";
  const tabs={timeline:"analyticsWeightTimelineTab",cycleDay:"analyticsWeightCycleDayTab",cyclePattern:"analyticsWeightPhaseTab"};
@@ -8357,13 +8394,13 @@ function renderAnalyticsScreen(){
  if(analyticsActiveTab==="training")renderWorkoutStats();
  if(analyticsActiveTab==="weight"){
   const meta=document.getElementById("analyticsCycleEstimateMeta");if(meta)meta.textContent="";
-  const rangedWeights=[...profileData.weightEntries].filter(w=>!analyticsIsSyntheticWeightEntry(w)&&validIsoDate(w?.date)&&(!start||w.date>=start)&&(!end||w.date<=end)&&Number.isFinite(Number(w.kg))&&Number(w.kg)>0).sort((a,b)=>a.date.localeCompare(b.date));
+  const rangedWeights=[...profileData.weightEntries].filter(w=>w?.isSynthetic!==true&&w?.syntheticType!=="linear_interpolation"&&validIsoDate(w?.date)&&(!start||w.date>=start)&&(!end||w.date<=end)&&Number.isFinite(Number(w.kg))&&Number(w.kg)>0).sort((a,b)=>a.date.localeCompare(b.date));
   const weightHost=document.getElementById("analyticsWeightChart"),weightLegend=document.getElementById("analyticsWeightLegend");
   if(analyticsWeightView==="timeline")renderAnalyticsWeightTimeline(weightHost,weightLegend,rows,rangedWeights,unit,profileData,start,end);
   else if(isPinkProfileActive())renderAnalyticsCycleWeightChart(weightHost,weightLegend,profileData,unit,start,end,analyticsWeightView==="cycleDay"?"cycleDay":"cyclePattern");
   else renderAnalyticsWeightTimeline(weightHost,weightLegend,rows,rangedWeights,unit,profileData,start,end);
   renderAnalyticsEnergyScatter(rangeInvalid?"9999-12-31":start,end,profileData);
-  renderAnalyticsGoalProjection(profileData,unit);
+  renderAnalyticsGoalProjection(profileData,unit,rangeInvalid?null:{start,end});
  }
  if(analyticsActiveTab==="cycle"&&isPinkProfileActive()){
   renderAnalyticsCycleOverview(start,end,profileData);
@@ -8399,8 +8436,8 @@ function openAnalyticsMetricPicker(){
 }
 function closeAnalyticsMetricPicker(options={}){
  const overlay=document.getElementById("analyticsMetricPickerSheet");if(!overlay||!analyticsMetricPickerOpen)return;
- if(!options?.fromHistory)popAnalyticsOverlayHistory();
  analyticsMetricPickerOpen=false;overlay.hidden=true;if(!analyticsExpandedChartOpen)analyticsUnlockModal();
+ if(!options?.fromHistory)popAnalyticsOverlayHistory();
  const focus=analyticsOverlayReturnFocus;analyticsOverlayReturnFocus=null;if(focus?.isConnected)requestAnimationFrame(()=>focus.focus());
 }
 function handleAnalyticsMetricSheetBackdrop(event){if(event.target===event.currentTarget)closeAnalyticsMetricPicker()}
@@ -8417,7 +8454,7 @@ function fillExpandedAnalyticsChart(){
  clone.classList.add("analytics-expanded-chart-copy");content.appendChild(clone);resetAnalyticsChartZoom();
  if(info.hostId==="analyticsCompareChart"){legendHost.innerHTML=analyticsCompareExpandedLegendMarkup(source)}
  else{const legend=info.legendId?document.getElementById(info.legendId):null;if(legend?.children.length){const copy=legend.cloneNode(true);copy.removeAttribute("id");copy.querySelectorAll("[id]").forEach(node=>node.removeAttribute("id"));legendHost.appendChild(copy)}}
- attachAnalyticsChartInteractions(content);renderAnalyticsRangeZoomControls();
+ attachAnalyticsChartInteractions(content);renderAnalyticsRangeZoomControls();renderExpandedAnalyticsChartSummary(info.hostId);
  return true;
 }
 function expandAnalyticsChart(hostId,title,legendId="",trigger=null){
@@ -8430,9 +8467,236 @@ function expandAnalyticsChart(hostId,title,legendId="",trigger=null){
 }
 function closeExpandedAnalyticsChart(options={}){
  const overlay=document.getElementById("analyticsChartExpandOverlay"),content=document.getElementById("analyticsChartExpandContent"),legend=document.getElementById("analyticsChartExpandLegend");if(!overlay||!analyticsExpandedChartOpen)return;
+ cancelAnalyticsChartGesture();analyticsExpandedChartOpen=false;analyticsExpandedChartSource=null;overlay.hidden=true;content?.replaceChildren();legend?.replaceChildren();document.getElementById("analyticsChartExpandSummary")?.replaceChildren();hideAnalyticsChartTooltip();if(!analyticsMetricPickerOpen)analyticsUnlockModal();
  if(!options?.fromHistory)popAnalyticsOverlayHistory();
- cancelAnalyticsChartGesture();analyticsExpandedChartOpen=false;analyticsExpandedChartSource=null;overlay.hidden=true;content?.replaceChildren();legend?.replaceChildren();hideAnalyticsChartTooltip();if(!analyticsMetricPickerOpen)analyticsUnlockModal();
  const focus=analyticsOverlayReturnFocus;analyticsOverlayReturnFocus=null;if(focus?.isConnected)requestAnimationFrame(()=>focus.focus());
+}
+// ---- 2.18.50 expanded-chart summaries ----
+// Each expanded chart opens with one short line about the data, with the method, the science and the limits
+// behind an (i). The line is a "Takeaway" only when the data pass a stated minimum (enough days, a test or an
+// interval that excludes no change); otherwise it is a plain description of what is plotted. Descriptive only:
+// nothing here changes records, goals, weights, cycle data or the maintenance estimator.
+const ANALYTICS_SUMMARY_MAX_CHARS=90;
+// Wilson 1927 score interval for a proportion k/n.
+function statWilson(k,n,z=1.96){if(!(n>0))return null;const p=k/n,d=1+z*z/n,c=(p+z*z/(2*n))/d,h=z*Math.sqrt(p*(1-p)/n+z*z/(4*n*n))/d;return {lo:Math.max(0,c-h),hi:Math.min(1,c+h)}}
+// Mann–Kendall trend test with a Theil–Sen slope. Serial correlation (yesterday's value predicting today's)
+// inflates the plain test, so its variance is scaled by the effective-sample-size factor of Yue & Wang (2004),
+// here with an AR(1) model of the detrended values: n/n* = 1 + 2 Σ (1 − k/n) r1^k, applied only when r1 > 0.
+function statTrendTest(xs,ys){
+ const n=ys.length;if(n<8||xs.length!==n)return null;
+ const mk=statMannKendall(ys),ts=statTheilSen(xs,ys);if(!mk||!ts)return null;
+ const resid=ys.map((v,i)=>v-(ts.intercept+ts.slope*xs[i])),m=statMean(resid);let num=0,den=0;
+ for(let i=0;i<n;i++){den+=(resid[i]-m)**2;if(i)num+=(resid[i]-m)*(resid[i-1]-m)}
+ const r1=den>0?num/den:0;let factor=1;if(r1>0)for(let k=1;k<n;k++){const rk=r1**k;if(rk<1e-6)break;factor+=2*(1-k/n)*rk}
+ const z=mk.z/Math.sqrt(factor);return {slope:ts.slope,z,p:statTwoSidedNormalP(z),r1,effectiveN:n/factor,n};
+}
+function analyticsSummaryLine(parts){
+ // Parts are in priority order; later ones are dropped until the line fits on one row.
+ const kept=parts.filter(Boolean);while(kept.length>1&&kept.join(" · ").length>ANALYTICS_SUMMARY_MAX_CHARS)kept.pop();return kept.join(" · ");
+}
+function analyticsSummaryPlural(n,word,plural=word+"s"){return `${analyticsFormatNumber(n)} ${n===1?word:plural}`}
+function analyticsSummaryContext(){
+ const start=document.getElementById("analyticsStartDate")?.value||"",end=document.getElementById("analyticsEndDate")?.value||"";
+ const profileData=analyticsViewProfileData(analyticsCurrentProfileData()),unit=document.getElementById("weightChartUnit")?.value||"lb";
+ const invalid=!!(start&&end&&start>end);let rows=null;
+ return {start,end,invalid,profileData,unit,get rows(){if(rows===null)rows=invalid?[]:analyticsDailyRows(start,end,profileData);return rows}};
+}
+const ANALYTICS_SUMMARY_SOURCES={
+ amdr:"Institute of Medicine 2005, Dietary Reference Intakes for macronutrients",
+ protein:"Morton et al. 2018, British Journal of Sports Medicine (49-trial meta-analysis)",
+ days:"Basiotis et al. 1987, Journal of Nutrition",
+ pace:"Helms et al. 2014, Journal of the International Society of Sports Nutrition",
+ hall:"Hall 2008, International Journal of Obesity",
+ who:"WHO 2020 physical activity guidelines (Bull et al. 2020, British Journal of Sports Medicine)",
+ detraining:"Mujika & Padilla 2000, Sports Medicine",
+ figo:"FIGO 2018 (Munro et al. 2018, International Journal of Gynecology & Obstetrics)",
+ fluid:"White et al. 2011, Obstetrics and Gynecology International",
+ trend:"Mann–Kendall test with the Yue & Wang 2004 serial-correlation correction"
+};
+function analyticsSummaryMacroBars(ctx){
+ const how="How to read: each bar is one logged day (for date ranges over 92 days, one week's daily "+analyticsCentreWord(false)+"), stacked by calories from protein and carbs (4 kcal/g) and fat (9 kcal/g). Grey is calories logged without a macro split. The white line is a 7-day "+analyticsCentreWord(false)+" and the dashed line your calorie goal. Unlogged days stay empty; they are not zero.";
+ if(ctx.invalid)return {kind:"description",text:"Choose a valid date range to read this chart.",details:[how]};
+ const food=ctx.rows.filter(r=>r.hasFood&&Number.isFinite(r.calories)),n=food.length;
+ if(!n)return {kind:"description",text:"No food logged in this date range.",details:[how]};
+ const cals=food.map(r=>r.calories),total=cals.reduce((a,b)=>a+b,0),kcal={protein:0,carbs:0,fat:0};
+ food.forEach(r=>{kcal.protein+=Math.max(0,Number(r.protein)||0)*4;kcal.carbs+=Math.max(0,Number(r.carbs)||0)*4;kcal.fat+=Math.max(0,Number(r.fat)||0)*9});
+ const macroTotal=kcal.protein+kcal.carbs+kcal.fat,unsplitShare=total>0?Math.max(0,total-macroTotal)/total:0,share=key=>macroTotal>0?kcal[key]/macroTotal*100:0;
+ const fmt=analyticsFormatNumber,lo=Math.min(...cals),hi=Math.max(...cals);
+ if(n<7)return {kind:"description",text:analyticsSummaryLine([`${analyticsSummaryPlural(n,"logged day")}`,`${fmt(lo)}–${fmt(hi)} kcal a day`]),details:[how,"Why no takeaway: with fewer than 7 logged days, an average still depends mostly on which days happened to be logged, so it says little about your usual intake."]};
+ const centre=analyticsCentre(cals),mean=statMean(cals),sd=Math.sqrt(statVar(cals)),cv=mean>0?sd/mean:0,needDays=Math.ceil((1.96*cv/.1)**2),t=statTQuantile975(n-1),half=t*sd/Math.sqrt(n);
+ const goal=Number(goals?.calories),goalPct=goal>0?(centre-goal)/goal*100:null,nearGoal=goal>0?food.filter(r=>Math.abs(r.calories-goal)<=goal*.1).length:0;
+ const amdr={protein:[10,35],carbs:[45,65],fat:[20,35]},flags=unsplitShare<=.2&&macroTotal>0?MACRO_DISPLAY_ORDER.filter(key=>share(key)<amdr[key][0]||share(key)>amdr[key][1]).map(key=>`${MACRO_DISPLAY_NAMES[key].toLowerCase()} ${share(key)<amdr[key][0]?"below":"above"} ${amdr[key][0]}–${amdr[key][1]}%`):[];
+ const head=`${analyticsCentreWord()} ${fmt(centre)} kcal/day${goalPct!==null?` (${Math.abs(goalPct)<.5?"at goal":`${fmt(Math.abs(goalPct))}% ${goalPct>0?"over":"under"} goal`})`:""}`;
+ const shares=unsplitShare<=.2&&macroTotal>0?MACRO_DISPLAY_ORDER.map(key=>`${MACRO_DISPLAY_NAMES[key].toLowerCase()} ${fmt(share(key))}%${share(key)<amdr[key][0]?" (low)":share(key)>amdr[key][1]?" (high)":""}`).join(", "):`${fmt(unsplitShare*100)}% of calories have no macro split`;
+ const weights=analyticsUniqueWeightMeasurements(ctx.profileData.weightEntries).filter(w=>!ctx.end||w.date<=ctx.end),latestKg=weights.length?weights[weights.length-1].kg:null;
+ const proteinCentre=analyticsCentre(food.map(r=>Number(r.protein)||0)),gPerKg=latestKg>0&&Number.isFinite(proteinCentre)?proteinCentre/latestKg:null;
+ const details=[how,
+  `Your data: ${analyticsSummaryPlural(n,"logged day")}; daily calories varied by ±${fmt(sd)} kcal (coefficient of variation ${fmt(cv*100)}%). The 95% interval for your mean intake is ${fmt(mean-half)}–${fmt(mean+half)} kcal. At this spread about ${analyticsSummaryPlural(needDays,"logged day")} pin your usual intake within ±10% (the Basiotis method: n = (1.96 × CV ÷ 10%)²).${goal>0?` ${fmt(nearGoal)} of ${n} days were within 10% of your ${fmt(goal)} kcal goal.`:""}`,
+  unsplitShare<=.2&&macroTotal>0?`Macro shares are of calories with a macro split. Usual adult ranges (AMDR): protein 10–35%, carbohydrate 45–65%, fat 20–35% of energy.${flags.length?` Outside them here (marked low or high): ${flags.join(", ")}.`:" All three are inside them."}${unsplitShare>.02?` ${fmt(unsplitShare*100)}% of calories have no split and are left out of the shares.`:""}`:`Macro shares are not shown because ${fmt(unsplitShare*100)}% of calories were logged without a macro split, which would distort them.`,
+  gPerKg!==null?`Protein: ${fmt(proteinCentre)} g/day, about ${fmt(gPerKg,1)} g per kg of your latest weight. The adult RDA is 0.8 g/kg; with resistance training, extra protein stopped adding muscle at about 1.6 g/kg in a large meta-analysis, and higher intakes are often advised while losing weight.`:"",
+  `Limits: these are logged amounts, and food records commonly under-report intake. Daily intake is not independent from day to day, so the interval is approximate. Sources: ${ANALYTICS_SUMMARY_SOURCES.amdr}; ${ANALYTICS_SUMMARY_SOURCES.protein}; ${ANALYTICS_SUMMARY_SOURCES.days}.`].filter(Boolean);
+ return {kind:"takeaway",text:analyticsSummaryLine([head,shares]),details};
+}
+function analyticsSummaryCompare(ctx){
+ const active=ANALYTICS_COMPARE_SERIES.filter(s=>analyticsSeriesOn("compare",s.key)),unit=analyticsCompareUnit(ANALYTICS_COMPARE_SERIES),fmt=analyticsFormatNumber,wu=weightUnitLabel(ctx.unit);
+ const how=`How to read: ${unit==="index"?(active.length>1?"these measures use different units, so each has its own small chart on the same dates.":"each line starts at 100 on its first day with a value, so 110 means 10% above that first day."):`lines show daily totals in ${unit}.`} For date ranges over 92 days each point is a week's daily ${analyticsCentreWord(false)}. Unlogged days are gaps, not zeros.`;
+ if(ctx.invalid)return {kind:"description",text:"Choose a valid date range to read this chart.",details:[how]};
+ if(!active.length)return {kind:"description",text:"No measures selected. Choose metrics to add lines.",details:[how]};
+ const series=active.map(s=>{const isWeight=s.source==="weightKg",pts=ctx.rows.filter(r=>Number.isFinite(r[s.source])).map(r=>({date:r.date,value:isWeight?kgToWeight(r[s.source],ctx.unit):r[s.source]}));
+  const span=pts.length>1?dayDifference(pts[0].date,pts[pts.length-1].date):0,u=isWeight?wu:s.unit;
+  const test=pts.length>=8&&span>=14?statTrendTest(pts.map(p=>dayDifference(pts[0].date,p.date)),pts.map(p=>p.value)):null;
+  return {...s,u,pts,span,test,digits:isWeight||u==="g"?1:0}});
+ const tested=series.filter(s=>s.test),q=statBenjaminiHochberg(tested.map(s=>s.test.p));tested.forEach((s,i)=>s.q=q[i]);
+ const phrase=s=>{if(!s.pts.length)return `${s.label}: nothing logged`;if(!s.test)return `${s.label}: too few values`;const wk=s.test.slope*7;return s.q<.05?`${s.label} ${wk>0?"rising":"falling"} ${fmt(Math.abs(wk),s.digits)} ${s.u}/wk`:`${s.label}: no clear trend`};
+ const lines=series.map(s=>{if(!s.pts.length)return `${s.label}: nothing logged in this date range.`;const vals=s.pts.map(p=>p.value);const range=`${analyticsSummaryPlural(s.pts.length,"value")} from ${fmt(Math.min(...vals),s.digits)} to ${fmt(Math.max(...vals),s.digits)} ${s.u}`;
+  if(!s.test)return `${s.label}: ${range}. A trend test needs 8 values over 14 days or more.`;
+  return `${s.label}: ${range}. Theil–Sen slope ${analyticsFormatSigned(s.test.slope*7,s.digits+1,` ${s.u}`)} per week; trend p ${s.test.p<.001?"< 0.001":"= "+fmt(s.test.p,3)}, adjusted q ${s.q<.001?"< 0.001":"= "+fmt(s.q,3)} (day-to-day carry-over r = ${fmt(s.test.r1,2)}, effective n ≈ ${fmt(s.test.effectiveN)}).`});
+ const details=[how,"Your data: "+lines.join(" "),`Method: a trend is reported only when the ${ANALYTICS_SUMMARY_SOURCES.trend} passes a 5% false-discovery-rate check across the lines shown. The slope is the median of all pairwise slopes, so single odd days barely move it.`,"Limits: lines moving together over time do not show that one drives the other; any two drifting series look related. To see how intake relates to weight, use Calories and weight change on the Weight tab, which pairs each week's intake with the next week's change."];
+ const parts=series.map(phrase);
+ return {kind:tested.length?"takeaway":"description",text:analyticsSummaryLine(parts.length>3?[...parts.slice(0,3),`+${parts.length-3} more in ⓘ`]:parts),details};
+}
+function analyticsSummaryWorkoutWeekly(ctx){
+ const how="How to read: each bar is a Monday-to-Sunday week, and its number is the days with a workout logged. Weeks cut by the date range show only their days inside it. MacroTrack counts workout days, not minutes or intensity.";
+ const metrics=ctx.invalid?null:workoutAnalyticsForRange(ctx.start,ctx.end),fmt=analyticsFormatNumber;
+ if(!metrics)return {kind:"description",text:"Choose a valid date range to read this chart.",details:[how]};
+ const full=metrics.weeks.filter(w=>w.rangeStart===w.start&&w.rangeEnd===w.end);
+ if(!metrics.count)return {kind:"description",text:`No workouts logged in ${analyticsSummaryPlural(metrics.days,"day")}.`,details:[how]};
+ if(full.length<4)return {kind:"description",text:analyticsSummaryLine([`${analyticsSummaryPlural(metrics.count,"workout day")} in ${analyticsSummaryPlural(metrics.days,"day")}`,`${analyticsSummaryPlural(metrics.activeWeeks,"active week")}`]),details:[how,"Why no takeaway: a weekly habit needs at least 4 full weeks in the date range; with fewer, one busy or quiet week dominates."]};
+ const rate=metrics.average??metrics.count*7/metrics.days,twoPlus=full.filter(w=>w.count>=2).length,test=full.length>=8?statTrendTest(full.map((w,i)=>i),full.map(w=>w.count)):null;
+ let gap=0,run=0;full.forEach(w=>{run=w.count?0:run+1;gap=Math.max(gap,run)});
+ const trendText=test&&test.p<.05?(test.slope>0?"trending up":"trending down"):"";
+ const details=[how,
+  `Your data: ${analyticsSummaryPlural(metrics.count,"workout day")} over ${analyticsSummaryPlural(metrics.days,"day")} (${fmt(rate,1)} a week${analyticsUseMedian?", median of full weeks":""}). ${twoPlus} of ${analyticsSummaryPlural(full.length,"full week")} had 2 or more workout days.${test?` Week-to-week trend: ${test.p<.05?`${test.slope>0?"rising":"falling"}, about ${analyticsFormatSigned(test.slope*4,1)} workout days a week per 4 weeks (p ${test.p<.001?"< 0.001":"= "+fmt(test.p,3)})`:`no clear trend (p = ${fmt(test.p,2)})`}, Mann–Kendall test corrected for carry-over between weeks.`:" A trend test needs 8 full weeks."}${gap>=2?` Longest break: ${analyticsSummaryPlural(gap,"full week")} without a workout.`:""}`,
+  `Science: the WHO advises muscle-strengthening activity on 2 or more days a week plus 150–300 minutes of moderate (or 75–150 vigorous) aerobic activity spread across the week. These counts can check frequency only, and only if those sessions include strength work.${gap>=2?" During breaks of a few weeks, endurance fitness measurably falls while strength is largely kept.":""}`,
+  `Sources: ${ANALYTICS_SUMMARY_SOURCES.who}${gap>=2?`; ${ANALYTICS_SUMMARY_SOURCES.detraining}`:""}.`];
+ return {kind:"takeaway",text:analyticsSummaryLine([`${fmt(rate,1)} workout days a week`,`2+ days in ${twoPlus} of ${full.length} weeks`,trendText]),details};
+}
+function analyticsSummaryWorkoutDistribution(ctx){
+ const how="How to read: each row is a workout type, with its number of workout days and its share of all workout days in the date range. One workout is counted per date.";
+ const metrics=ctx.invalid?null:workoutAnalyticsForRange(ctx.start,ctx.end),fmt=analyticsFormatNumber;
+ if(!metrics)return {kind:"description",text:"Choose a valid date range to read this chart.",details:[how]};
+ const n=metrics.count,dist=metrics.distribution;if(!n||!dist.length)return {kind:"description",text:"No workouts logged in this date range.",details:[how]};
+ const top=dist[0],pct=top.count/n*100,k=dist.length;
+ if(n<8)return {kind:"description",text:analyticsSummaryLine(dist.slice(0,3).map(d=>`${d.name} ${d.count}`).concat(k>3?[`${k-3} more`]:[])),details:[how,"Why no takeaway: with fewer than 8 workout days, one or two sessions change every share a lot."]};
+ const H=-dist.reduce((s,d)=>{const p=d.count/n;return s+p*Math.log(p)},0),J=k>1?H/Math.log(k):1,ci=statWilson(top.count,n);
+ const text=k===1?`All ${analyticsSummaryPlural(n,"workout day")} were ${top.name}`:pct>=50?`Mostly ${top.name}: ${fmt(pct)}% of ${analyticsSummaryPlural(n,"workout day")}`:J>=.85?`Fairly even across ${k} types · top: ${top.name} ${fmt(pct)}%`:`Top: ${top.name}, ${fmt(pct)}% of ${analyticsSummaryPlural(n,"workout day")}`;
+ const details=[how,
+  `Your data: ${k} type${k===1?"":"s"} over ${analyticsSummaryPlural(n,"workout day")}. ${top.name} is ${fmt(pct)}% (95% Wilson interval ${fmt(ci.lo*100)}–${fmt(ci.hi*100)}%, the share you would likely see over a longer stretch of the same routine).${k>1?` Evenness ${fmt(J,2)} on a 0–1 scale, where 1 is an equal split (Shannon evenness).`:""}`,
+  "Science: training adaptations are specific to the training done, so this mix shows which qualities you are building. The WHO advises both muscle-strengthening (2+ days a week) and regular aerobic activity.",
+  `Limits: type names are your own labels; MacroTrack cannot tell what each session trained. Source: ${ANALYTICS_SUMMARY_SOURCES.who}.`];
+ return {kind:"takeaway",text:analyticsSummaryLine([text,k>1&&!/types/.test(text)?`${k} types`:""]),details};
+}
+function analyticsSummaryWeightTimeline(ctx){
+ const u=weightUnitLabel(ctx.unit),fmt=analyticsFormatNumber;
+ const how=`How to read: blue dots are your weigh-ins. The green line is a robust local trend (a Theil–Sen fit over ±14 days), and the shaded band shows the typical day-to-day scatter around it. The trend breaks across gaps of more than 14 days; missing days are never filled in.${isPinkProfileActive()?" Dashed pink lines mark logged period starts.":""}`;
+ if(ctx.invalid)return {kind:"description",text:"Choose a valid date range to read this chart.",details:[how]};
+ const weights=analyticsUniqueWeightMeasurements(ctx.profileData.weightEntries).filter(w=>(!ctx.start||w.date>=ctx.start)&&(!ctx.end||w.date<=ctx.end)),n=weights.length;
+ if(!n)return {kind:"description",text:"No weigh-ins in this date range.",details:[how]};
+ const vals=weights.map(w=>kgToWeight(w.kg,ctx.unit)),span=dayDifference(weights[0].date,weights[n-1].date);
+ if(n<6||span<14)return {kind:"description",text:analyticsSummaryLine([analyticsSummaryPlural(n,"weigh-in"),n>1?`${fmt(Math.min(...vals),1)}–${fmt(Math.max(...vals),1)} ${u}`:`${fmt(vals[0],1)} ${u}`,n>1?`over ${analyticsSummaryPlural(span,"day")}`:""]),details:[how,"Why no takeaway: a rate needs at least 6 weigh-ins over 14 days or more. Over shorter spans, water, salt, glycogen and food in the gut can move the scale more than real change does."]};
+ const pts=weights.map((w,i)=>({x:dayDifference(weights[0].date,w.date),y:vals[i]})),fit=analyticsTheilSenWithInterval(pts,1.96);
+ if(!fit)return {kind:"description",text:analyticsSummaryPlural(n,"weigh-in"),details:[how]};
+ const rate=fit.slope*7,lo=fit.lo*7,hi=fit.hi*7,meanW=statMean(vals),pct=rate/meanW*100,scatter=1.4826*medianValue(pts.map(p=>Math.abs(p.y-(fit.intercept+fit.slope*p.x))));
+ const rd=Math.max(Math.abs(lo),Math.abs(hi))<1?2:1,kcalDay=Math.abs(fit.slope*(ctx.unit==="lb"?.45359237:1)*KCAL_PER_KG_TISSUE),dir=lo>0?"up":hi<0?"down":"flat";
+ const text=dir==="flat"?analyticsSummaryLine(["No clear change",`between ${analyticsFormatSigned(lo,rd)} and ${analyticsFormatSigned(hi,rd)} ${u}/week`]):analyticsSummaryLine([`${dir==="down"?"Down":"Up"} ${fmt(Math.abs(rate),rd)} ${u}/week (${fmt(Math.abs(pct),pct<1&&pct>-1?2:1)}% of body weight)`,`likely ${fmt(Math.min(Math.abs(lo),Math.abs(hi)),rd)}–${fmt(Math.max(Math.abs(lo),Math.abs(hi)),rd)}`]);
+ const details=[how,
+  `Your data: ${analyticsSummaryPlural(n,"weigh-in")} over ${analyticsSummaryPlural(span,"day")}. The overall rate is ${analyticsFormatSigned(rate,2,` ${u}`)} a week (95% interval ${analyticsFormatSigned(lo,2)} to ${analyticsFormatSigned(hi,2)}, Sen's method)${dir==="flat"?", which includes no change":""}. Readings scatter about ±${fmt(scatter,1)} ${u} around that line, so two single weigh-ins can differ by up to about ${fmt(2.77*scatter,1)} ${u} from noise alone (1.96 × √2 × scatter). The label at the end of the green line is the latest local rate, which can differ from this whole-range rate.`,
+  dir==="flat"?"Science: day-to-day weight moves with water, salt, glycogen and gut contents, so small real changes take several weeks of weigh-ins to show.":`Science: ${dir==="down"?"losing about 0.5–1% of body weight a week is a commonly advised pace that limits muscle loss; faster loss tends to cost more lean tissue. ":""}By the 7,700 kcal/kg rule of thumb this rate matches roughly ${fmt(Math.round(kcalDay/10)*10)} kcal a day ${dir==="down"?"below":"above"} balance, but early and short-term changes are partly water and glycogen, so treat that as a rough guide.`,
+  `Limits: weigh-ins on nearby days are related, so the interval is somewhat optimistic. A straight-line rate assumes the pace held across the date range. Sources: ${dir==="down"?ANALYTICS_SUMMARY_SOURCES.pace+"; ":""}${ANALYTICS_SUMMARY_SOURCES.hall}.`];
+ return {kind:"takeaway",text,details};
+}
+function analyticsSummaryCycleWeight(ctx,mode){
+ const u=weightUnitLabel(ctx.unit),fmt=analyticsFormatNumber,data=analyticsObservedCycleWeightData(ctx.profileData,ctx.start,ctx.end);
+ const safety="Descriptive only: cycle information never adjusts your weights or the maintenance estimates, and it is not for contraception or diagnosis.";
+ if(mode==="cycleDay"){
+  const how="How to read: each colour is one completed cycle (one logged period start to the next), and each dot a weigh-in placed by its cycle day; day 1 is the period start. White dots are the median on days with weigh-ins from 2 or more cycles.";
+  const cycles=data.cyclesWithMeasurements,points=cycles.reduce((s,c)=>s+c.points.length,0);
+  if(!cycles.length)return {kind:"description",text:"No weigh-ins inside completed cycles in this date range.",details:[how,safety]};
+  return {kind:"description",text:analyticsSummaryLine([`${analyticsSummaryPlural(points,"weigh-in")} from ${analyticsSummaryPlural(cycles.length,"completed cycle")}, by cycle day`]),details:[how,"Reading it: these are actual weights, so any overall gain or loss puts cycles at different heights. To compare the shape of each cycle, switch to Cycle pattern, which centres each cycle on its own median.","Science: self-reported fluid retention is lowest mid-follicular, rises around ovulation and peaks on the first day of bleeding, so bumps around a period are expected. Source: "+ANALYTICS_SUMMARY_SOURCES.fluid+".",safety]};
+ }
+ const how="How to read: each completed cycle is centred on its own median weight, so the dots show how far each weigh-in sat above or below that cycle's usual level, by cycle day. The dashed line is zero; white dots are the median deviation on days with 2 or more cycles.";
+ const normalized=data.cyclesWithMeasurements.filter(c=>c.baselineKg!==null).map(c=>({...c,patternPoints:c.points.filter(p=>Number.isFinite(p.deviationKg))})).filter(c=>c.patternPoints.length);
+ if(!normalized.length)return {kind:"description",text:"Needs 2+ weigh-ins within a completed cycle.",details:[how,safety]};
+ const holdout=analyticsCyclePatternHoldout(normalized),devs=normalized.flatMap(c=>c.patternPoints.map(p=>kgToWeight(p.deviationKg,ctx.unit)));
+ const spreadText=`${analyticsSummaryPlural(normalized.length,"cycle")} · swings ${analyticsFormatSigned(Math.min(...devs),1)} to ${analyticsFormatSigned(Math.max(...devs),1)} ${u}`;
+ if(!holdout.assessable)return {kind:"description",text:spreadText,details:[how,"Why no takeaway: testing whether a pattern repeats needs 4 completed cycles with at least 3 weigh-ins each, so it can be checked on cycles it was not built from.",safety]};
+ let wins=0,losses=0;holdout.heldOutCases.forEach(c=>{const model=Math.abs(c.observedDeviationKg-c.predictionDeviationKg),none=Math.abs(c.observedDeviationKg);if(model<none)wins++;else if(model>none)losses++});
+ const p=statBinomialUpperP(wins,wins+losses,.5),better=holdout.improvementPct>0&&p<.05,mae=v=>fmt(kgToWeight(v,ctx.unit),2);
+ const text=better?`A repeating pattern: it predicted unseen cycles ${fmt(holdout.improvementPct)}% better than none`:"No repeating pattern beyond normal day-to-day noise yet";
+ return {kind:"takeaway",text,details:[how,`Your data: each cycle was hidden in turn and predicted from the others' median deviation on the same cycle day. Typical error ${mae(holdout.modelMaeKg)} ${u} with the pattern versus ${mae(holdout.baselineMaeKg)} ${u} assuming no pattern, over ${holdout.heldOutMeasurements} weigh-ins in ${holdout.heldOutCycles} cycles. The pattern was closer on ${wins} of ${wins+losses} weigh-ins (one-sided sign test p ${p<.001?"< 0.001":"= "+fmt(p,3)}).`,"Science: self-reported fluid retention peaks on the first day of bleeding and is lowest mid-follicular, so some people see a repeating rise around their period. Source: "+ANALYTICS_SUMMARY_SOURCES.fluid+".","Limits: weigh-ins within a cycle are related, so the sign test is approximate. "+safety]};
+}
+function analyticsSummaryEnergyScatter(ctx){
+ const u=weightUnitLabel(ctx.unit),fmt=analyticsFormatNumber;
+ const how="How to read: each dot is one week, placed by your average daily calories that week (x) and how much your average weight changed by the next week (y). Green weeks lost, amber gained; darker dots are more recent. The blue line is a robust Theil–Sen fit, and where it crosses zero is your break-even intake. The dashed grey line is the 7,700 kcal/kg rule of thumb.";
+ const pairs=ctx.invalid?[]:analyticsWeeklyEnergyPairs(ctx.start,ctx.end,ctx.profileData);
+ if(pairs.length<4)return {kind:"description",text:`${pairs.length} of 4 usable weeks so far`,details:[how,"A usable week has 4+ food-logged days and 2+ weigh-ins in it and in the next week. With fewer than 4 such weeks no line is fitted."]};
+ const xs=pairs.map(p=>p.calories),ys=pairs.map(p=>kgToWeight(p.changeKg,ctx.unit)),sp=statSpearman(xs,ys),be=analyticsEnergyBreakEven(pairs,ctx.unit),fit=statTheilSen(xs,ys),r10=v=>fmt(Math.round(v/10)*10);
+ const rhoText=sp?`ρ = ${fmt(sp.rho,2)}${sp.p<.05?"":" (could be chance)"}`:"";
+ const meaningful=sp&&sp.p<.05&&sp.rho>0;
+ const text=be&&meaningful?analyticsSummaryLine([`Break-even ≈ ${r10(be.x)} kcal/day`,be.range?`likely ${r10(be.range[0])}–${r10(be.range[1])}`:"range unclear",rhoText]):analyticsSummaryLine([`${pairs.length} weeks`,sp&&sp.p<.05?(sp.rho>0?"more calories went with more gain":"unexpected: more calories, less gain"):"no clear calorie–weight link yet",rhoText]);
+ const details=[how,
+  `Your data: ${pairs.length} weeks from ${r10(Math.min(...xs))} to ${r10(Math.max(...xs))} kcal/day.${sp?` Spearman rank correlation ρ = ${fmt(sp.rho,2)} (p ${sp.p<.001?"< 0.001":"= "+fmt(sp.p,3)}).`:""}${fit?` Each extra 100 kcal/day went with ${analyticsFormatSigned(fit.slope*100,2,` ${u}`)} a week; the rule of thumb predicts about +${fmt(kgToWeight(700/KCAL_PER_KG_TISSUE,ctx.unit),2)} ${u}.`:""}${be?` Break-even ${r10(be.x)} kcal/day${be.range?`, 80% range ${r10(be.range[0])}–${r10(be.range[1])} (Sen's slope interval)`:""}; below it you lost in ${be.below.lost} of ${be.below.n} weeks, above it gained in ${be.above.gained} of ${be.above.n}.`:" No break-even is shown because the fitted line does not cross zero within your logged calories."}`,
+  `Science: the 7,700 kcal/kg rule is a simplification; early changes and leaner bodies shift more water and lean tissue, so weight often moves more per calorie than it predicts. Source: ${ANALYTICS_SUMMARY_SOURCES.hall}.`,
+  "Limits: a takeaway needs a positive correlation unlikely to be chance (p < 0.05). Logging gaps, under-logging, water and timing add noise, which also flattens the fitted line. This is a description, not the Maintenance estimate."];
+ return {kind:be&&meaningful?"takeaway":"description",text,details};
+}
+function analyticsSummaryCycleLength(ctx){
+ const how="How to read: each dot is one completed cycle, from one logged period start to the next, placed at the date that cycle ended. The shaded band is the middle half of your cycles (from 4 cycles). Cycles shorter than 15 or longer than 60 days are left out as likely logging gaps.";
+ const safety="Descriptive, not a diagnosis and not for contraception. If your cycles change markedly, talk with a clinician.";
+ const vals=ctx.invalid?[]:analyticsCompletedCycleIntervals(ctx.profileData).filter(i=>i.cycleLength>=15&&i.cycleLength<=60&&(!ctx.start||i.nextStart>=ctx.start)&&(!ctx.end||i.nextStart<=ctx.end)).map(i=>i.cycleLength),n=vals.length,fmt=analyticsFormatNumber;
+ if(!n)return {kind:"description",text:"No completed cycles end in this date range.",details:[how,safety]};
+ const med=medianValue(vals),lo=Math.min(...vals),hi=Math.max(...vals);
+ if(n<3)return {kind:"description",text:n===1?`1 completed cycle: ${lo} days`:`2 completed cycles: ${lo} and ${hi} days`,details:[how,"Why no takeaway: judging how regular cycles are needs at least 3 completed cycles; FIGO assesses regularity over about a year.",safety]};
+ const usual=med>=24&&med<=38,spread=hi-lo;
+ const text=analyticsSummaryLine([`Median ${fmt(med)} days, ${lo}–${hi}`,usual?"within the usual 24–38 days":"outside the usual 24–38 days",spread<=7?"regular by FIGO":spread<=9?"regular by FIGO (if under 26 or over 41)":`varies ${spread} days`]);
+ return {kind:"takeaway",text,details:[how,`Your data: ${analyticsSummaryPlural(n,"completed cycle")}; median ${fmt(med)} days, shortest ${lo}, longest ${hi} (a ${spread}-day difference).`,"Science: FIGO counts 24–38 days as usual cycle frequency, and cycles as regular when the shortest and longest differ by 7 days or less at ages 26–41, or 9 days or less at other ages. Only about 13% of cycles are exactly 28 days.",`Limits: a missed period-start log makes one long and one missing cycle. Sources: ${ANALYTICS_SUMMARY_SOURCES.figo}; Bull et al. 2019, npj Digital Medicine. ${safety}`]};
+}
+function analyticsSummaryBleeding(ctx){
+ const how="How to read: each point is a date with a cycle record, at its logged bleeding level (0 none, 1 spotting, 2 light, 3 medium, 4 heavy). Dates without a record are unknown, not zero.";
+ const safety="Descriptive, not a diagnosis. Heavy bleeding is judged by volume and its effect on daily life, which these levels can't measure; see a clinician if bleeding concerns you.";
+ const records=ctx.invalid?[]:ctx.rows.filter(r=>r.cycle),fmt=analyticsFormatNumber;
+ if(!records.length)return {kind:"description",text:"No cycle dates logged in this date range.",details:[how,safety]};
+ const bleeding=records.filter(r=>["light","medium","heavy"].includes(r.cycle.flow)).map(r=>r.date).sort(),spotting=records.filter(r=>r.cycle.flow==="spotting").length,heavy=records.filter(r=>r.cycle.flow==="heavy").length;
+ // Episodes: logged bleeding dates no more than 2 days apart (one unlogged or spotting day inside a period is allowed).
+ const episodes=[];bleeding.forEach(d=>{const last=episodes[episodes.length-1];if(last&&dayDifference(last.end,d)<=2)last.end=d;else episodes.push({start:d,end:d})});
+ const lengths=episodes.map(e=>dayDifference(e.start,e.end)+1),base=[`${analyticsSummaryPlural(bleeding.length,"bleeding date")}`,spotting?`${spotting} spotting`:""];
+ if(episodes.length<2)return {kind:"description",text:analyticsSummaryLine([...base,`${analyticsSummaryPlural(records.length,"logged date")}`]),details:[how,"Why no takeaway: describing typical period length needs at least 2 logged periods in the date range.",safety]};
+ const med=medianValue(lengths),long=lengths.filter(l=>l>8).length;
+ const text=analyticsSummaryLine([`${episodes.length} periods, median ${analyticsSummaryPlural(med,"day")} of bleeding`,long?`${long} longer than 8 days`:"all within the usual 8 days or less",heavy?`${heavy} heavy`:""]);
+ return {kind:"takeaway",text,details:[how,`Your data: ${analyticsSummaryPlural(bleeding.length,"date")} with light, medium or heavy bleeding form ${episodes.length} periods (dates up to 2 days apart are grouped), lasting ${lengths.join(", ")} days. ${spotting} spotting and ${heavy} heavy dates.`,`Science: FIGO counts bleeding lasting up to 8 days as usual duration. Source: ${ANALYTICS_SUMMARY_SOURCES.figo}.`,"Limits: an unlogged day inside a period shortens or splits it here. "+safety]};
+}
+function analyticsSummarySymptoms(ctx){
+ const how="How to read: each bar is the share of dates with a cycle record on which that symptom was logged. Several symptoms can share a date, so shares can add up to more than 100%.";
+ const s=ctx.invalid?{loggedCycleDays:0,symptomDays:0,items:[]}:analyticsSymptomFrequency(ctx.rows),fmt=analyticsFormatNumber,visible=s.items.filter(i=>analyticsSeriesOn("symptoms",i.key));
+ if(!s.loggedCycleDays)return {kind:"description",text:"No cycle dates logged in this date range.",details:[how]};
+ if(!s.items.length)return {kind:"description",text:`No symptoms on ${analyticsSummaryPlural(s.loggedCycleDays,"logged date")}`,details:[how]};
+ const top=(visible[0]||s.items[0]),n=s.loggedCycleDays;
+ if(n<10)return {kind:"description",text:analyticsSummaryLine([`${top.label} on ${top.count} of ${n} logged dates`,`${analyticsSummaryPlural(s.items.length,"symptom")} logged`]),details:[how,"Why no takeaway: with fewer than 10 logged dates, one or two entries change every share a lot."]};
+ const ci=statWilson(top.count,n);
+ return {kind:"takeaway",text:analyticsSummaryLine([`${top.label} on ${fmt(top.sharePct)}% of logged dates (likely ${fmt(ci.lo*100)}–${fmt(ci.hi*100)}%)`,`${analyticsSummaryPlural(s.items.length,"symptom")}`]),details:[how,`Your data: ${s.symptomDays} of ${n} logged dates had a symptom. ${top.label}: ${top.count} dates, 95% Wilson interval ${fmt(ci.lo*100)}–${fmt(ci.hi*100)}%.`,"Science: most menstruating people notice some symptoms before or during their period. To see when in the cycle each symptom tends to happen, use Symptoms by cycle day.","Limits: days with symptoms are more likely to be logged than ordinary days, so these shares can overstate how often symptoms occur. Descriptive, not a diagnosis."]};
+}
+function analyticsExpandedChartSummary(hostId){
+ const ctx=analyticsSummaryContext();
+ switch(hostId){
+  case "analyticsMacroBarsChart":return analyticsSummaryMacroBars(ctx);
+  case "analyticsCompareChart":return analyticsSummaryCompare(ctx);
+  case "workoutWeeklyChart":return analyticsSummaryWorkoutWeekly(ctx);
+  case "workoutDistribution":return analyticsSummaryWorkoutDistribution(ctx);
+  case "analyticsWeightChart":return isPinkProfileActive()&&analyticsWeightView!=="timeline"?analyticsSummaryCycleWeight(ctx,analyticsWeightView==="cycleDay"?"cycleDay":"cyclePattern"):analyticsSummaryWeightTimeline(ctx);
+  case "analyticsEnergyScatter":return analyticsSummaryEnergyScatter(ctx);
+  case "analyticsCycleLengthChart":return analyticsSummaryCycleLength(ctx);
+  case "analyticsBleedingChart":return analyticsSummaryBleeding(ctx);
+  case "analyticsSymptomsChart":return analyticsSummarySymptoms(ctx);
+  default:return null;
+ }
+}
+function renderExpandedAnalyticsChartSummary(hostId){
+ const host=document.getElementById("analyticsChartExpandSummary");if(!host)return;
+ let summary=null;try{summary=analyticsExpandedChartSummary(hostId)}catch(error){summary=null}
+ if(!summary?.text){host.replaceChildren();host.hidden=true;delete host.dataset.summaryKind;return}
+ host.hidden=false;host.dataset.summaryKind=summary.kind;
+ const label=summary.kind==="takeaway"?"Takeaway":"What it shows",details=(summary.details||[]).filter(Boolean);
+ host.innerHTML=`<span class="analytics-chart-summary-kind">${label}</span><p class="analytics-chart-summary-text">${escapeHTML(summary.text)}</p>${details.length?`<details class="info-tip info-tip-right analytics-chart-summary-tip"><summary aria-label="How to read this chart and the method behind the summary" title="Information">i</summary><div class="info-tip-popover">${details.map(p=>`<p>${escapeHTML(p)}</p>`).join("")}</div></details>`:""}`;
 }
 // ---- 2.18.18 chart date-range zoom (DEC-042) ----
 // Date-axis charts (inline and expanded) carry data-range-* attributes. Starting a drag on a data
@@ -8484,32 +8748,42 @@ function applyAnalyticsChartRangeZoom(fromDate,toDate){
  if(!validIsoDate(fromDate)||!validIsoDate(toDate))return false;
  const lo=fromDate<=toDate?fromDate:toDate,hi=fromDate<=toDate?toDate:fromDate;if(lo===hi)return false;
  const current=analyticsCurrentRangeSnapshot();if(current.preset==="custom"&&current.start===lo&&current.end===hi)return false;
- analyticsChartRangeZoomStack.push(current);
+ analyticsChartRangeZoomStack.push(current);analyticsChartRangeRedoStack.length=0;
  const select=document.getElementById("analyticsRangePreset"),start=document.getElementById("analyticsStartDate"),end=document.getElementById("analyticsEndDate");
  analyticsCustomDatesEditing=false;if(select)select.value="custom";if(start)start.value=lo;if(end)end.value=hi;setAnalyticsRangePresetVisibility();
  saveAnalyticsViewPreferences({rangePreset:"custom",start:lo,end:hi});renderAnalyticsScreen();
  if(analyticsExpandedChartOpen)fillExpandedAnalyticsChart();
  renderAnalyticsRangeZoomControls();return true;
 }
-function resetAnalyticsChartRangeZoom(){const base=analyticsChartRangeZoomStack[0];if(!base)return false;analyticsChartRangeZoomStack.length=0;restoreAnalyticsRangeSnapshot(base);return true}
-function stepBackAnalyticsChartRangeZoom(){const previous=analyticsChartRangeZoomStack.pop();if(!previous)return false;restoreAnalyticsRangeSnapshot(previous);return true}
+function resetAnalyticsChartRangeZoom(){const base=analyticsChartRangeZoomStack[0];if(!base)return false;clearAnalyticsChartRangeHistory();restoreAnalyticsRangeSnapshot(base);return true}
+// Undo and redo step through the date ranges set by selecting on a chart. Picking a range from the
+// date-range pills (or typing dates) clears both.
+function stepBackAnalyticsChartRangeZoom(){const previous=analyticsChartRangeZoomStack.pop();if(!previous)return false;analyticsChartRangeRedoStack.push(analyticsCurrentRangeSnapshot());restoreAnalyticsRangeSnapshot(previous);return true}
+function stepForwardAnalyticsChartRangeZoom(){const next=analyticsChartRangeRedoStack.pop();if(!next)return false;analyticsChartRangeZoomStack.push(analyticsCurrentRangeSnapshot());restoreAnalyticsRangeSnapshot(next);return true}
+const ANALYTICS_UNDO_ICON='<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 2.5 7 6 10.5M3 7h6.5a4 4 0 0 1 0 8H8"/></svg>',ANALYTICS_REDO_ICON='<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M10 3.5 13.5 7 10 10.5M13 7H6.5a4 4 0 0 0 0 8H8"/></svg>';
+function analyticsRangeHistoryButton(kind){
+ const button=document.createElement("button"),undo=kind==="undo";button.type="button";
+ button.className=`analytics-expand-button analytics-range-history-button ${undo?"analytics-chart-undo-zoom":"analytics-chart-redo-zoom"}`;
+ button.innerHTML=undo?ANALYTICS_UNDO_ICON:ANALYTICS_REDO_ICON;button.setAttribute("aria-label",undo?"Undo: back to the previous date range":"Redo: forward to the next date range");button.title=undo?"Undo date range":"Redo date range";
+ button.addEventListener("click",()=>undo?stepBackAnalyticsChartRangeZoom():stepForwardAnalyticsChartRangeZoom());return button;
+}
 function renderAnalyticsRangeZoomControls(){
- const zoomed=analyticsChartRangeZoomStack.length>0;
- // Undo zoom sits beside Expand on every date chart (where the zoom was made) while a zoom is active.
- // The link at the end of the date-range line is only a fallback for a tab with no date chart.
+ const zoomed=analyticsChartRangeZoomStack.length>0,canRedo=analyticsChartRangeRedoStack.length>0,history=zoomed||canRedo;
+ // Undo and redo sit beside Expand on every date chart while there is a range to step to; the one
+ // with nowhere to go is dimmed. The link at the end of the date-range line is only a fallback for a
+ // tab with no date chart.
  let chartUndoVisible=false;
- document.querySelectorAll("#analyticsScreen .analytics-expand-button:not(.analytics-chart-undo-zoom)").forEach(expand=>{
+ const sync=(group,show)=>{group.classList.toggle("hidden",!show);const [undo,redo]=group.children;undo.disabled=!zoomed;redo.disabled=!canRedo;undo.classList.toggle("hidden",!show);redo.classList.toggle("hidden",!show)};
+ document.querySelectorAll("#analyticsScreen .analytics-expand-button:not(.analytics-range-history-button)").forEach(expand=>{
   const id=(expand.getAttribute("onclick")||"").match(/expandAnalyticsChart\('([^']+)'/)?.[1],chart=id&&document.getElementById(id);
-  const show=zoomed&&!!chart?.querySelector("svg.tracking-chart[data-range-start]");
-  let undo=expand.previousElementSibling?.classList.contains("analytics-chart-undo-zoom")?expand.previousElementSibling:null;
-  if(!undo&&!show)return;
-  if(!undo){
-   undo=document.createElement("button");undo.type="button";undo.className="analytics-expand-button analytics-chart-undo-zoom";
-   undo.textContent="Undo zoom";undo.setAttribute("aria-label","Undo zoom: return to the date range before zooming");
-   undo.addEventListener("click",()=>resetAnalyticsChartRangeZoom());expand.before(undo);
-  }
-  undo.classList.toggle("hidden",!show);if(show&&undo.offsetParent)chartUndoVisible=true;
+  const show=history&&!!chart?.querySelector("svg.tracking-chart[data-range-start]");
+  let group=expand.previousElementSibling?.classList.contains("analytics-range-history")?expand.previousElementSibling:null;
+  if(!group&&!show)return;
+  if(!group){group=document.createElement("span");group.className="analytics-range-history";group.setAttribute("role","group");group.setAttribute("aria-label","Date range history");group.append(analyticsRangeHistoryButton("undo"),analyticsRangeHistoryButton("redo"));expand.before(group)}
+  sync(group,show);if(show&&group.offsetParent)chartUndoVisible=true;
  });
+ const expandedGroup=document.getElementById("analyticsChartExpandHistory");
+ if(expandedGroup){if(!expandedGroup.children.length)expandedGroup.append(analyticsRangeHistoryButton("undo"),analyticsRangeHistoryButton("redo"));sync(expandedGroup,history&&!!document.querySelector("#analyticsChartExpandContent svg.tracking-chart[data-range-start]"))}
  document.getElementById("analyticsRangeResetZoom")?.classList.toggle("hidden",!zoomed||chartUndoVisible);
  const viewSvg=document.querySelector("#analyticsChartExpandContent svg.tracking-chart[data-range-start]");
  document.getElementById("analyticsChartExpandReset")?.classList.toggle("hidden",!zoomed&&!(Number(viewSvg?.dataset.viewK||1)>1.001));
@@ -8763,6 +9037,7 @@ function showAnalyticsChartTooltip(text,x,y,point=null){
 }
 function hideAnalyticsChartTooltip(){
  const tip=document.getElementById("analyticsChartTooltip");if(tip){tip.classList.add("hidden");tip.style.visibility=""}
+ document.querySelectorAll(".goal-projection-cursor").forEach(node=>node.remove());
  if(analyticsSelectedChartPoint){analyticsSelectedChartPoint.classList.remove("analytics-point-selected");analyticsSelectedChartPoint.removeAttribute("aria-describedby");analyticsSelectedChartPoint.ownerSVGElement?.querySelectorAll(".analytics-chart-crosshair").forEach(line=>line.remove());analyticsSelectedChartPoint=null}
 }
 function analyticsSvgPointFromEvent(svg,event){
@@ -8852,7 +9127,7 @@ function analyticsSeriesSvg(rows,active,unit,options={}){
   const lastPoint=[...rows].reverse().find(r=>Number.isFinite(r[s.key]));
   if(options.endLabels!==false&&active.length<=4&&lastPoint){const lx=x(lastPoint.date),ly=y(lastPoint[s.key]);labels+=`<text class="analytics-end-label" x="${Math.min(W-R,lx)}" y="${Math.max(T+10,ly-9)}" text-anchor="end" fill="${s.color}" style="fill:${s.color}">${escapeHTML(s.short||s.label)}</text>`}
  });
- const validRows=rows.map(r=>({date:r.date,x:x(r.date),valid:active.some(s=>Number.isFinite(r[s.key]))})).filter(p=>p.valid);
+ const tickSet=Array.isArray(options.tickDates)?new Set(options.tickDates):null,validRows=rows.map(r=>({date:r.date,x:x(r.date),valid:tickSet?tickSet.has(r.date):active.some(s=>Number.isFinite(r[s.key]))})).filter(p=>p.valid);
  const tickRows=validRows.length?[validRows[0],validRows[Math.floor((validRows.length-1)/2)],validRows[validRows.length-1]]:[];
  const ticks=[...new Map(tickRows.map(p=>[p.date,p])).values()].map((p,i,arr)=>`<text x="${p.x}" y="${H-10}" text-anchor="${i===0?"start":i===arr.length-1?"end":"middle"}">${formatShortDate(p.date)}</text>`).join("");
  const brush=rows.length>1?analyticsRangeBrushAttributes(minDate,spanDays,L,W-R,"round"):"";
@@ -8866,19 +9141,22 @@ function renderAnalyticsSeriesChart(hostId,legendId,rows,chartKey,series,unit,op
  const vals=active.flatMap(s=>available.map(r=>r[s.key]).filter(v=>Number.isFinite(v)));
  if(!vals.length){host.innerHTML='<div class="analytics-empty-state">All series are hidden. Open Choose metrics to select one.</div>';legend.innerHTML=analyticsCompareLegendMarkup(chartKey,series);if(chartKey==="compare")renderAnalyticsMetricPickerStatus();return}
  if(options.smallMultiples&&active.length>1){
-  // Mixed units: one compact chart per measure, all sharing the same date axis.
-  host.innerHTML=`<div class="analytics-small-multiples">${active.map(s=>{const own=rows.filter(r=>Number.isFinite(r[s.key]));if(!own.length)return `<div class="analytics-small-multiple"><div class="analytics-small-multiple-title" style="color:${s.color}">${escapeHTML(s.label)}</div><div class="analytics-empty-state">No ${escapeHTML(s.label.toLowerCase())} recorded in this range.</div></div>`;return `<div class="analytics-small-multiple"><div class="analytics-small-multiple-title" style="color:${s.color}">${escapeHTML(s.label)} <span class="muted">${escapeHTML(s.unit||"")}</span></div>${analyticsSeriesSvg(rows,[s],s.unit||"",{...options,tightScale:s.source==="weightKg",height:150,endLabels:false,unitLabel:"",goals:(options.goals||[]).filter(g=>g.seriesKey===s.key),ariaLabel:`${s.label} over time`})}</div>`}).join("")}</div>`;
+  // Mixed units: one compact chart per measure, all sharing the same date axis; the date labels come from every shown measure, and each scale fits its own data (not forced to start at 0).
+  const sharedTickDates=rows.filter(r=>active.some(s=>Number.isFinite(r[s.key]))).map(r=>r.date);
+  host.innerHTML=`<div class="analytics-small-multiples">${active.map(s=>{const own=rows.filter(r=>Number.isFinite(r[s.key]));if(!own.length)return `<div class="analytics-small-multiple"><div class="analytics-small-multiple-title" style="color:${s.color}">${escapeHTML(s.label)}</div><div class="analytics-empty-state">No ${escapeHTML(s.label.toLowerCase())} recorded in this range.</div></div>`;return `<div class="analytics-small-multiple"><div class="analytics-small-multiple-title" style="color:${s.color}">${escapeHTML(s.label)} <span class="muted">${escapeHTML(s.unit||"")}</span></div>${analyticsSeriesSvg(rows,[s],s.unit||"",{...options,tightScale:true,tickDates:sharedTickDates,height:150,endLabels:false,unitLabel:"",goals:(options.goals||[]).filter(g=>g.seriesKey===s.key),ariaLabel:`${s.label} over time`})}</div>`}).join("")}</div>`;
  }else host.innerHTML=analyticsSeriesSvg(rows,active,unit,{...options,goals:(options.goals||[]).filter(g=>!g.seriesKey||active.some(s=>s.key===g.seriesKey)),ariaLabel:options.ariaLabel||`${chartKey} over time`});
  legend.innerHTML=analyticsCompareLegendMarkup(chartKey,series);
  attachAnalyticsChartInteractions(host);animateAnalyticsChartElements(host);
  if(chartKey==="compare")renderAnalyticsMetricPickerStatus();
 }
+const ANALYTICS_UNSPLIT_COLOR="#64748b";
+function analyticsUnsplitCalories(calories,macroKcal){const total=Number(calories),split=Number(macroKcal)||0;return Number.isFinite(total)?Math.max(0,total-split):0}
 // Daily (or, for long ranges, 7-day mean) calories stacked by macro energy, with a
 // 7-point average line and the calorie goal. Unlogged days are left empty.
 function renderAnalyticsMacroBars(rows,start,end){
  const host=document.getElementById("analyticsMacroBarsChart"),legend=document.getElementById("analyticsMacroBarsLegend"),unitLabel=document.getElementById("analyticsMacroBarsUnit");if(!host||!legend)return;
  const parts=MACRO_DISPLAY_ORDER.map(key=>({key,label:MACRO_DISPLAY_NAMES[key],factor:key==="fat"?9:4}));
- legend.innerHTML=parts.map(p=>`<span class="tracking-legend-item"><i class="tracking-legend-swatch" style="background:${ANALYTICS_MACRO_COLORS[p.key]}"></i>${p.label}</span>`).join("")+`<span class="tracking-legend-item"><i class="tracking-legend-swatch" style="background:#e2e8f0"></i>7-day average</span><span class="tracking-legend-item">- - Goal</span>`;
+ legend.innerHTML=parts.map(p=>`<span class="tracking-legend-item"><i class="tracking-legend-swatch" style="background:${ANALYTICS_MACRO_COLORS[p.key]}"></i>${p.label}</span>`).join("")+`<span class="tracking-legend-item"><i class="tracking-legend-swatch analytics-unsplit-swatch" style="background:${ANALYTICS_UNSPLIT_COLOR}"></i>No macro split<details class="info-tip analytics-legend-info"><summary aria-label="About No macro split" title="Information">i</summary><div class="info-tip-popover">Calories logged without a carbs, fat and protein breakdown, such as quick logs or calorie-only foods. This grey part fills each bar up to the day's total calories.</div></details></span><span class="tracking-legend-item"><i class="tracking-legend-swatch" style="background:#e2e8f0"></i>7-day ${analyticsCentreWord(false)}</span><span class="tracking-legend-item">- - Goal</span>`;
  const food=rows.filter(r=>r.hasFood);
  if(!validIsoDate(start)||!validIsoDate(end)||start>end||!food.length){host.innerHTML='<div class="analytics-empty-state">No food logged in this range yet. Log meals on Home and daily calories appear here.</div>';return}
  const agg=analyticsAggregateRows(food,["calories","carbs","fat","protein"],start,end),data=agg.rows.filter(r=>Number.isFinite(r.calories));
@@ -8886,12 +9164,16 @@ function renderAnalyticsMacroBars(rows,start,end){
  const goal=Number(goals?.calories),stackMax=Math.max(...data.map(r=>Math.max(r.calories,parts.reduce((n,p)=>n+(Number(r[p.key])||0)*p.factor,0))),goal>0?goal:0)*1.08||1;
  const W=640,H=230,L=46,R=14,T=16,B=36,plotW=W-L-R,plotH=H-T-B,first=start,days=Math.max(1,dayDifference(start,end)+(agg.bucket==="week"?7:1)),slot=plotW/days*(agg.bucket==="week"?7:1),barW=Math.max(2,Math.min(26,slot*.72)),x=date=>L+dayDifference(first,date)/days*plotW+slot/2,y=v=>T+(stackMax-v)/stackMax*plotH;
  let grid="";for(let i=0;i<=3;i++){const yy=T+i*plotH/3,v=stackMax-i*stackMax/3;grid+=`<line x1="${L}" y1="${yy}" x2="${W-R}" y2="${yy}" stroke="#2b394e" stroke-opacity=".55"/><text x="${L-6}" y="${yy+4}" text-anchor="end">${analyticsCompactNumber(v)}</text>`}
- const bars=data.map(r=>{let base=0;const cx=x(r.date);const segs=parts.map(p=>{const kcal=Math.max(0,Number(r[p.key])||0)*p.factor,h=kcal/stackMax*plotH,yTop=y(base+kcal);base+=kcal;return h>0?`<rect x="${(cx-barW/2).toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" fill="${ANALYTICS_MACRO_COLORS[p.key]}" rx="1.5"/>`:""}).join("");const label=`${agg.bucket==="week"?`Week of ${r.date} (daily mean)`:r.date}: ${fmtWhole(r.calories)} kcal · carbs ${fmtWhole(r.carbs)} g · fat ${fmtWhole(r.fat)} g · protein ${fmtWhole(r.protein)} g`;return `<g class="analytics-macro-bar">${segs}<circle cx="${cx.toFixed(1)}" cy="${y(r.calories).toFixed(1)}" r="0.01" fill="transparent"><title>${escapeHTML(label)}</title></circle></g>`}).join("");
- const avgPoints=data.map((r,i)=>{const windowRows=data.slice(Math.max(0,i-6),i+1);return {date:r.date,value:windowRows.reduce((n,w)=>n+w.calories,0)/windowRows.length}});
+ const bars=data.map(r=>{let base=0;const cx=x(r.date);const segs=parts.map(p=>{const kcal=Math.max(0,Number(r[p.key])||0)*p.factor,h=kcal/stackMax*plotH,yTop=y(base+kcal);base+=kcal;return h>0?`<rect x="${(cx-barW/2).toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" fill="${ANALYTICS_MACRO_COLORS[p.key]}" rx="1.5"/>`:""}).join("");
+  // Calories with no macro breakdown (quick logs, calorie-only foods) stack on top in a neutral grey,
+  // so every bar reaches the day's total. Under 1 kcal is rounding, not a missing split.
+  const unsplit=analyticsUnsplitCalories(r.calories,base),unsplitH=unsplit/stackMax*plotH,unsplitSeg=unsplit>=1?`<rect class="analytics-unsplit-segment" x="${(cx-barW/2).toFixed(1)}" y="${y(base+unsplit).toFixed(1)}" width="${barW.toFixed(1)}" height="${unsplitH.toFixed(1)}" fill="${ANALYTICS_UNSPLIT_COLOR}" rx="1.5"/>`:"";
+  const label=`${agg.bucket==="week"?`Week of ${r.date} (daily ${analyticsUseMedian?"median":"mean"})`:r.date}: ${fmtWhole(r.calories)} kcal · carbs ${fmtWhole(r.carbs)} g · fat ${fmtWhole(r.fat)} g · protein ${fmtWhole(r.protein)} g${unsplit>=1?` · ${fmtWhole(unsplit)} kcal with no macro split`:""}`;return `<g class="analytics-macro-bar">${segs}${unsplitSeg}<circle cx="${cx.toFixed(1)}" cy="${y(r.calories).toFixed(1)}" r="0.01" fill="transparent"><title>${escapeHTML(label)}</title></circle></g>`}).join("");
+ const avgPoints=data.map((r,i)=>{const windowRows=data.slice(Math.max(0,i-6),i+1);return {date:r.date,value:analyticsCentre(windowRows.map(w=>w.calories))}});
  const avgLine=agg.bucket==="day"&&avgPoints.length>2?`<polyline class="analytics-average-line" points="${avgPoints.map(p=>`${x(p.date).toFixed(1)},${y(p.value).toFixed(1)}`).join(" ")}" fill="none" stroke="#e2e8f0" stroke-width="2" stroke-linejoin="round" opacity=".85"/>`:"";
  const goalLine=goal>0?`<line class="analytics-goal-line" x1="${L}" y1="${y(goal)}" x2="${W-R}" y2="${y(goal)}" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="6 5"><title>Calorie goal: ${fmtWhole(goal)} kcal</title></line><text x="${W-R}" y="${y(goal)-5}" text-anchor="end" fill="#94a3b8">Goal ${analyticsCompactNumber(goal)}</text>`:"";
  const ticks=[start,addIsoDays(start,Math.round(dayDifference(start,end)/2)),end].filter((d,i,a)=>a.indexOf(d)===i).map((d,i,a)=>`<text x="${i===0?L:i===a.length-1?W-R:L+plotW/2}" y="${H-10}" text-anchor="${i===0?"start":i===a.length-1?"end":"middle"}">${formatShortDate(d)}</text>`).join("");
- host.innerHTML=`<svg class="tracking-chart analytics-macro-bars" viewBox="0 0 ${W} ${H}" role="img" aria-label="Calories by macronutrient per ${agg.bucket==="week"?"week (daily mean)":"logged day"}"${analyticsRangeBrushAttributes(start,days,L,W-R,"floor")}>${grid}${bars}${goalLine}${avgLine}${ticks}<text x="${L}" y="11">kcal</text></svg>`;
+ host.innerHTML=`<svg class="tracking-chart analytics-macro-bars" viewBox="0 0 ${W} ${H}" role="img" aria-label="Calories by macronutrient per ${agg.bucket==="week"?`week (daily ${analyticsUseMedian?"median":"mean"})`:"logged day"}"${analyticsRangeBrushAttributes(start,days,L,W-R,"floor")}>${grid}${bars}${goalLine}${avgLine}${ticks}<text x="${L}" y="11">kcal</text></svg>`;
  attachAnalyticsChartInteractions(host);
 }
 function analyticsLegendButton(chartKey,series){const on=analyticsSeriesOn(chartKey,series.key);return `<button type="button" class="analytics-legend-toggle ${on?"":"off"}" data-chart-key="${escapeHTML(chartKey)}" data-series-key="${escapeHTML(series.key)}" aria-pressed="${on}" onclick="toggleAnalyticsSeries('${chartKey}','${series.key}')"><i class="tracking-legend-swatch" style="background:${series.color}"></i>${series.label}</button>`}
@@ -8915,35 +9197,43 @@ function analyticsTheilSenWithInterval(points,z=1.2816){
  const lo=slopes[Math.max(0,Math.min(N-1,Math.floor((N-c)/2)))],hi=slopes[Math.max(0,Math.min(N-1,Math.ceil((N+c)/2)))];
  return {slope,lo,hi,intercept:medianValue(points.map(p=>p.y-slope*p.x))};
 }
-function analyticsGoalProjection(profileData=analyticsCurrentProfileData(),goalKg=loadGoalWeightKg()){
+// With a range ({start,end}, the Analytics date range) the rate comes from the weigh-ins in that range
+// and the projection starts at its latest weigh-in. Without one, the last 5 weeks of weigh-ins are used.
+function analyticsGoalProjection(profileData=analyticsCurrentProfileData(),goalKg=loadGoalWeightKg(),range=null){
  if(!(goalKg>0))return null;
- const byDate=new Map();for(const e of profileData.weightEntries||[]){if(analyticsIsSyntheticWeightEntry(e))continue;const kg=Number(e?.kg);if(!validIsoDate(e?.date)||!(kg>0)||e.date>today())continue;const list=byDate.get(e.date)||[];list.push(kg);byDate.set(e.date,list)}
- const dates=[...byDate.keys()].sort();if(!dates.length)return {goalKg,status:"noData"};
- const last=dates[dates.length-1],from=addIsoDays(last,-34),window=dates.filter(d=>d>=from).map(d=>({date:d,x:dayDifference(from,d),y:byDate.get(d).reduce((t,v)=>t+v,0)/byDate.get(d).length}));
- const history=dates.filter(d=>d>=addIsoDays(last,-62)).map(d=>({date:d,kg:byDate.get(d).reduce((t,v)=>t+v,0)/byDate.get(d).length}));
- const span=window.length>1?window[window.length-1].x-window[0].x:0;
- if(window.length<6||span<14)return {goalKg,status:"needsData",count:window.length,span,history,last};
+ const ranged=!!range&&validIsoDate(range.start)&&validIsoDate(range.end)&&range.start<=range.end;
+ const byDate=new Map();for(const e of profileData.weightEntries||[]){if(e?.isSynthetic===true||e?.syntheticType==="linear_interpolation")continue;const kg=Number(e?.kg);if(!validIsoDate(e?.date)||!(kg>0)||e.date>today())continue;if(ranged&&(e.date<range.start||e.date>range.end))continue;const list=byDate.get(e.date)||[];list.push(kg);byDate.set(e.date,list)}
+ const dates=[...byDate.keys()].sort();if(!dates.length)return {goalKg,status:"noData",ranged};
+ const mean=d=>byDate.get(d).reduce((t,v)=>t+v,0)/byDate.get(d).length,last=dates[dates.length-1],from=ranged?dates[0]:addIsoDays(last,-34);
+ let window=dates.filter(d=>d>=from).map(d=>({date:d,x:dayDifference(from,d),y:mean(d)}));
+ const history=dates.filter(d=>d>=(ranged?from:addIsoDays(last,-62))).map(d=>({date:d,kg:mean(d)}));
+ const span=window.length>1?window[window.length-1].x-window[0].x:0,count=window.length;
+ if(window.length<6||span<14)return {goalKg,status:"needsData",count,span,history,last,ranged};
+ // Long ranges: fit weekly means (Theil–Sen compares every pair of points).
+ if(window.length>240){const weeks=new Map();for(const p of window){const k=Math.floor(p.x/7);const w=weeks.get(k)||{xs:[],ys:[]};w.xs.push(p.x);w.ys.push(p.y);weeks.set(k,w)}window=[...weeks.values()].map(w=>({x:w.xs.reduce((t,v)=>t+v,0)/w.xs.length,y:w.ys.reduce((t,v)=>t+v,0)/w.ys.length}))}
  const fit=analyticsTheilSenWithInterval(window),xLast=dayDifference(from,last),level=fit.intercept+fit.slope*xLast,delta=goalKg-level;
- const base={goalKg,status:"ok",fit,from,last,level,delta,history,count:window.length};
+ const base={goalKg,status:"ok",fit,from,last,level,delta,history,count,ranged};
  if(Math.abs(delta)<0.25)return {...base,status:"atGoal"};
  const toward=s=>Math.sign(s)===Math.sign(delta)&&Math.abs(s)>1e-5,days=s=>toward(s)?delta/s:Infinity;
  if(!toward(fit.slope))return {...base,status:"away"};
  const fast=Math.abs(fit.lo)>Math.abs(fit.hi)?fit.lo:fit.hi,slow=fast===fit.lo?fit.hi:fit.lo;
  return {...base,days:days(fit.slope),daysEarliest:days(fast),daysLatest:days(slow)};
 }
-function renderAnalyticsGoalProjection(profileData=analyticsCurrentProfileData(),unit="lb"){
+function renderAnalyticsGoalProjection(profileData=analyticsCurrentProfileData(),unit="lb",range=null){
  const panel=document.getElementById("analyticsGoalProjectionPanel"),summary=document.getElementById("analyticsGoalProjectionSummary"),chart=document.getElementById("analyticsGoalProjectionChart"),meta=document.getElementById("analyticsGoalProjectionMeta");if(!panel)return;
- const p=analyticsGoalProjection(profileData);panel.classList.toggle("hidden",!p);if(!p)return;
+ const p=analyticsGoalProjection(profileData,loadGoalWeightKg(),range);panel.classList.toggle("hidden",!p);if(!p)return;
  const u=weightUnitLabel(unit),w=kg=>analyticsFormatNumber(kgToWeight(kg,unit),1),goalText=`${w(p.goalKg)} ${u}`,date=n=>formatShortDate(addIsoDays(p.last,Math.round(n))),horizon=366;
  if(meta)meta.textContent=`Goal ${goalText}`;
- if(p.status==="noData"||p.status==="needsData"){summary.textContent=p.status==="noData"?"Log a few weigh-ins to see a projection.":`Needs 6 weigh-ins over at least 14 days in the last 5 weeks (now ${p.count} over ${p.span} days).`;chart.innerHTML="";return}
+ if(p.status==="noData"||p.status==="needsData"){summary.textContent=p.status==="noData"?(p.ranged?"No weigh-ins in this date range. Pick a longer range.":"Log a few weigh-ins to see a projection."):`Needs 6 weigh-ins over at least 14 days ${p.ranged?"in this date range":"in the last 5 weeks"} (now ${p.count} over ${p.span} days).`;chart.innerHTML="";return}
+
  const rateWeek=kgToWeight(p.fit.slope*7,unit),rateText=`${rateWeek>0?"+":"−"}${analyticsFormatNumber(Math.abs(rateWeek),2)} ${u}/week`;
  if(p.status==="atGoal")summary.innerHTML=`<strong>You're at your goal.</strong> Trend ${w(p.level)} ${u} · ${escapeHTML(rateText)}`;
  else if(p.status==="away")summary.innerHTML=`<strong>Trend is moving away from the goal</strong> (${escapeHTML(rateText)}), so there's no arrival date at this rate.`;
  else if(p.days>horizon)summary.innerHTML=`<strong>More than a year away</strong> at ${escapeHTML(rateText)}.`;
  else summary.innerHTML=`<strong>Around ${escapeHTML(date(p.days))}</strong> at ${escapeHTML(rateText)} · likely ${escapeHTML(date(p.daysEarliest))} to ${p.daysLatest>horizon?"over a year":escapeHTML(date(p.daysLatest))}`;
+ summary.insertAdjacentHTML("beforeend",`<span class="goal-projection-basis">Rate from weigh-ins ${escapeHTML(p.history[0].date===p.last?formatShortDate(p.last):`${formatShortDate(p.history[0].date)} – ${formatShortDate(p.last)}`)}${p.ranged?" (selected date range)":""}</span>`);
  // Chart: recent weigh-ins, the fitted trend, the projection with its band, and the goal line.
- const W=640,H=230,L=46,R=W-14,T=14,B=H-34,endDays=p.status==="ok"&&p.days<=horizon?Math.min(horizon,Math.max(21,Math.ceil((Number.isFinite(p.daysLatest)?Math.min(p.daysLatest,p.days*1.6):p.days*1.6)))):42;
+ const W=640,H=244,L=46,R=W-14,T=18,B=H-42,endDays=p.status==="ok"&&p.days<=horizon?Math.min(horizon,Math.max(21,Math.ceil((Number.isFinite(p.daysLatest)?Math.min(p.daysLatest,p.days*1.6):p.days*1.6)))):42;
  const first=p.history[0].date,lastX=dayDifference(first,p.last),maxX=lastX+endDays,X=d=>L+d/maxX*(R-L);
  const line=(s,d)=>p.level+s*(d-lastX),ys=[...p.history.map(h=>h.kg),p.goalKg,line(p.fit.slope,maxX),line(p.fit.lo,maxX),line(p.fit.hi,maxX)];
  let lo=Math.min(...ys),hi=Math.max(...ys);const pad=Math.max((hi-lo)*.08,0.3);lo-=pad;hi+=pad;const Y=kg=>T+(hi-kg)/(hi-lo)*(B-T);
@@ -8953,14 +9243,79 @@ function renderAnalyticsGoalProjection(profileData=analyticsCurrentProfileData()
  const band=[lastX,maxX].map(d=>`${X(d).toFixed(1)},${Y(line(p.fit.hi,d)).toFixed(1)}`).join(" ")+" "+[maxX,lastX].map(d=>`${X(d).toFixed(1)},${Y(line(p.fit.lo,d)).toFixed(1)}`).join(" ");
  const fromX=dayDifference(first,p.from),trend=`${X(Math.max(0,fromX)).toFixed(1)},${Y(line(p.fit.slope,Math.max(0,fromX))).toFixed(1)} ${X(lastX).toFixed(1)},${Y(p.level).toFixed(1)}`;
  const proj=`${X(lastX).toFixed(1)},${Y(p.level).toFixed(1)} ${X(maxX).toFixed(1)},${Y(line(p.fit.slope,maxX)).toFixed(1)}`;
- const dots=p.history.map(h=>`<circle cx="${X(dayDifference(first,h.date)).toFixed(1)}" cy="${Y(h.kg).toFixed(1)}" r="3.2" fill="#60a5fa" stroke="#0f172a" stroke-width="1"><title>${h.date}: ${w(h.kg)} ${u}</title></circle>`).join("");
- const arrival=p.status==="ok"&&p.days<=endDays?`<line x1="${X(lastX+p.days).toFixed(1)}" x2="${X(lastX+p.days).toFixed(1)}" y1="${Y(p.goalKg).toFixed(1)}" y2="${B}" stroke="#22c55e" stroke-dasharray="2 3"/><text x="${Math.min(R-20,X(lastX+p.days)).toFixed(1)}" y="${B+24}" text-anchor="middle" font-size="10" font-weight="700" fill="#22c55e">${escapeHTML(date(p.days))}</text>`:"";
- const axis=`<text x="${L}" y="${B+24}" font-size="10" fill="#94a3b8">${escapeHTML(formatShortDate(first))}</text><text x="${X(lastX).toFixed(1)}" y="${B+12}" text-anchor="middle" font-size="10" fill="#94a3b8">Latest</text>`;
- chart.innerHTML=`<svg class="tracking-chart goal-projection-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${escapeHTML(summary.textContent)}">${grid}
+ // Weigh-in dots carry no <title>: the chart's own scrub reads every date along the line instead.
+ const dots=p.history.map(h=>`<circle class="goal-projection-dot" cx="${X(dayDifference(first,h.date)).toFixed(1)}" cy="${Y(h.kg).toFixed(1)}" r="3.2" fill="#60a5fa" stroke="#0f172a" stroke-width="1"/>`).join("");
+ const arrivalX=p.status==="ok"&&p.days<=endDays?X(lastX+p.days):null;
+ const arrival=arrivalX!==null?`<line x1="${arrivalX.toFixed(1)}" x2="${arrivalX.toFixed(1)}" y1="${Y(p.goalKg).toFixed(1)}" y2="${B}" stroke="#22c55e" stroke-dasharray="2 3"/><text class="goal-projection-arrival" x="${Math.max(L+24,Math.min(R-24,arrivalX)).toFixed(1)}" y="${B+31}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#22c55e">${escapeHTML(date(p.days))}</text>`:"";
+ // Date axis: weekly, fortnightly, monthly or quarterly ticks with faint verticals, plus a marker at the latest weigh-in.
+ const dateTicks=analyticsGoalProjectionDateTicks(first,maxX);let lastTickX=-Infinity;
+ const xAxis=dateTicks.map(t=>{const tx=X(t.day);if(tx<L+14||tx>R-14||tx-lastTickX<46)return "";lastTickX=tx;return `<line class="goal-projection-vgrid" x1="${tx.toFixed(1)}" x2="${tx.toFixed(1)}" y1="${T}" y2="${B}" stroke="#334155" stroke-opacity=".28"/><line x1="${tx.toFixed(1)}" x2="${tx.toFixed(1)}" y1="${B}" y2="${B+4}" stroke="#64748b"/><text class="goal-projection-tick" x="${tx.toFixed(1)}" y="${B+15}" text-anchor="middle" font-size="10" fill="#94a3b8">${escapeHTML(t.label)}</text>`}).join("");
+ const latestX=X(lastX),latestLabelX=Math.max(L+30,Math.min(R-30,latestX));
+ const axis=`<line x1="${L}" x2="${R}" y1="${B}" y2="${B}" stroke="#475569"/>${xAxis}<line x1="${latestX.toFixed(1)}" x2="${latestX.toFixed(1)}" y1="${T}" y2="${B}" stroke="#94a3b8" stroke-opacity=".5" stroke-dasharray="1 3"/>${arrivalX!==null&&Math.abs(arrivalX-latestX)<70?"":`<text class="goal-projection-latest" x="${latestLabelX.toFixed(1)}" y="${B+31}" text-anchor="middle" font-size="10" fill="#94a3b8">Latest ${escapeHTML(formatShortDate(p.last))}</text>`}`;
+ chart.dataset.goalProjection=JSON.stringify({first,lastX,fromX:Math.max(0,fromX),maxX,level:p.level,slope:p.fit.slope,lo:p.fit.lo,hi:p.fit.hi,unit,L,R,T,B,yLo:lo,yHi:hi,band:p.status==="ok"||p.status==="away",weighIns:Object.fromEntries(p.history.map(h=>[h.date,h.kg]))});
+ chart.innerHTML=`<svg class="tracking-chart goal-projection-chart" viewBox="0 0 ${W} ${H}" role="img" tabindex="0" aria-label="${escapeHTML(summary.textContent)} Tap or drag along the chart to read values by date.">${grid}
  <line x1="${L}" x2="${R}" y1="${Y(p.goalKg).toFixed(1)}" y2="${Y(p.goalKg).toFixed(1)}" stroke="#22c55e" stroke-dasharray="6 4"/><text x="${R}" y="${(Y(p.goalKg)-5).toFixed(1)}" text-anchor="end" font-size="10" font-weight="700" fill="#22c55e">Goal ${escapeHTML(goalText)}</text>
  ${p.status==="ok"||p.status==="away"?`<polygon points="${band}" fill="#34d399" fill-opacity=".16"/>`:""}<polyline points="${trend}" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/><polyline points="${proj}" fill="none" stroke="#10b981" stroke-width="2.2" stroke-dasharray="7 5" stroke-linecap="round"/>${dots}${arrival}${axis}</svg>`;
  attachAnalyticsChartInteractions(chart);
 }
+function analyticsGoalProjectionDateTicks(first,maxX){
+ const out=[],month=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+ if(maxX<=100){const step=maxX<=42?7:14;for(let d=0;d<=maxX;d+=step)out.push({day:d,label:formatShortDate(addIsoDays(first,d))});return out}
+ const every=maxX<=250?1:maxX<=500?2:3,[y0,m0]=first.split("-").map(Number);
+ for(let i=1;i<40;i++){const total=m0-1+i;if(total%every)continue;const y=y0+Math.floor(total/12),m=total%12,iso=`${y}-${String(m+1).padStart(2,"0")}-01`,day=dayDifference(first,iso);if(day>maxX)break;out.push({day,label:m===0?`Jan ’${String(y).slice(2)}`:month[m]})}
+ return out;
+}
+// Reading the goal projection: tap, or drag along the chart, to see the trend (up to the latest
+// weigh-in) or the projection with its likely range (after it) for that date, and any weigh-in.
+function analyticsGoalProjectionReadout(info,day){
+ const d=Math.max(0,Math.min(info.maxX,Math.round(day))),date=addIsoDays(info.first,d),u=weightUnitLabel(info.unit),f=kg=>`${analyticsFormatNumber(kgToWeight(kg,info.unit),1)} ${u}`,at=s=>info.level+s*(d-info.lastX);
+ const parts=[date],weighIn=info.weighIns?.[date];
+ if(Number.isFinite(weighIn))parts.push(`Weigh-in ${f(weighIn)}`);
+ let value=null;
+ if(d>info.lastX){value=at(info.slope);const a=at(info.lo),b=at(info.hi),low=analyticsFormatNumber(kgToWeight(Math.min(a,b),info.unit),1),high=analyticsFormatNumber(kgToWeight(Math.max(a,b),info.unit),1);parts.push(`Projected ${f(value)}`+(info.band&&low!==high?` (likely ${low}–${high} ${u})`:""))}
+ else if(d>=info.fromX){value=at(info.slope);parts.push(`Trend ${f(value)}`)}
+ else if(Number.isFinite(weighIn))value=weighIn;
+ return {day:d,date,value,text:parts.join(" · ")};
+}
+function showAnalyticsGoalProjectionAt(svg,day,clientX=null,clientY=null){
+ const host=svg?.closest?.("#analyticsGoalProjectionChart");let info=null;try{info=JSON.parse(host?.dataset.goalProjection||"null")}catch{}if(!info)return null;
+ const r=analyticsGoalProjectionReadout(info,day),X=d=>info.L+d/info.maxX*(info.R-info.L),Y=kg=>info.T+(info.yHi-kg)/(info.yHi-info.yLo)*(info.B-info.T),x=X(r.day);
+ let cursor=svg.querySelector(".goal-projection-cursor");
+ if(!cursor){cursor=document.createElementNS("http://www.w3.org/2000/svg","g");cursor.setAttribute("class","goal-projection-cursor");cursor.setAttribute("aria-hidden","true");cursor.innerHTML='<line stroke="#e2e8f0" stroke-opacity=".7" stroke-width="1.2"/><circle r="5" fill="#10b981" stroke="#e2e8f0" stroke-width="2"/>';svg.appendChild(cursor)}
+ const [line,dot]=cursor.children;line.setAttribute("x1",x.toFixed(1));line.setAttribute("x2",x.toFixed(1));line.setAttribute("y1",String(info.T));line.setAttribute("y2",String(info.B));
+ if(Number.isFinite(r.value)){dot.setAttribute("cx",x.toFixed(1));dot.setAttribute("cy",Y(r.value).toFixed(1));dot.style.display=""}else dot.style.display="none";
+ svg.dataset.goalDay=String(r.day);
+ const box=dot.style.display===""?dot.getBoundingClientRect():line.getBoundingClientRect();
+ showAnalyticsChartTooltip(r.text,clientX??box.left+box.width/2,box.top+box.height/2,null);
+ return r;
+}
+function hideAnalyticsGoalProjectionCursor(){document.querySelectorAll(".goal-projection-cursor").forEach(node=>node.remove())}
+(function installAnalyticsGoalProjectionScrub(){
+ const host=document.getElementById("analyticsGoalProjectionChart");if(!host)return;let drag=null;
+ const dayAt=(svg,clientX)=>{let info=null;try{info=JSON.parse(host.dataset.goalProjection||"null")}catch{}const pt=analyticsSvgPointFromEvent(svg,{clientX,clientY:0});if(!info||!pt)return null;return (Math.min(info.R,Math.max(info.L,pt.x))-info.L)/(info.R-info.L)*info.maxX};
+ host.addEventListener("pointerdown",event=>{
+  const svg=event.target.closest?.("svg.goal-projection-chart");if(!svg||(event.pointerType==="mouse"&&event.button!==0))return;
+  drag={id:event.pointerId,x:event.clientX,y:event.clientY,svg,mode:event.pointerType==="mouse"?"scrub":"pending"};
+  if(drag.mode==="scrub"){const d=dayAt(svg,event.clientX);if(d!==null)showAnalyticsGoalProjectionAt(svg,d,event.clientX)}
+ });
+ host.addEventListener("pointermove",event=>{
+  const g=drag;if(!g||event.pointerId!==g.id){if(event.pointerType==="mouse"&&!drag){const svg=event.target.closest?.("svg.goal-projection-chart"),d=svg&&dayAt(svg,event.clientX);if(svg&&d!==null)showAnalyticsGoalProjectionAt(svg,d,event.clientX)}return}
+  const dx=event.clientX-g.x,dy=event.clientY-g.y;
+  if(g.mode==="pending"){if(Math.hypot(dx,dy)<6)return;if(Math.abs(dy)>Math.abs(dx)){drag=null;return}g.mode="scrub";try{g.svg.setPointerCapture?.(event.pointerId)}catch{}}
+  const d=dayAt(g.svg,event.clientX);if(d!==null)showAnalyticsGoalProjectionAt(g.svg,d,event.clientX);
+ });
+ const end=event=>{const g=drag;if(!g||event.pointerId!==g.id)return;drag=null;if(g.mode==="pending"&&event.type==="pointerup"){const d=dayAt(g.svg,event.clientX);if(d!==null)showAnalyticsGoalProjectionAt(g.svg,d,event.clientX)}};
+ host.addEventListener("pointerup",end);host.addEventListener("pointercancel",end);
+ host.addEventListener("pointerleave",event=>{if(event.pointerType==="mouse"&&!drag){hideAnalyticsChartTooltip();hideAnalyticsGoalProjectionCursor()}});
+ // While scrubbing, a horizontal drag must not scroll or swipe the page.
+ host.addEventListener("touchmove",event=>{if(drag?.mode==="scrub"&&event.cancelable)event.preventDefault()},{passive:false});
+ host.addEventListener("keydown",event=>{
+  const svg=event.target.closest?.("svg.goal-projection-chart");if(!svg)return;const step={ArrowLeft:-1,ArrowRight:1}[event.key];if(!step)return;event.preventDefault();
+  let info=null;try{info=JSON.parse(host.dataset.goalProjection||"null")}catch{}if(!info)return;
+  const current=svg.dataset.goalDay!==undefined?Number(svg.dataset.goalDay):info.lastX;showAnalyticsGoalProjectionAt(svg,current+step*(event.shiftKey?7:1));
+ });
+ host.addEventListener("focusout",event=>{if(!host.contains(event.relatedTarget)){hideAnalyticsChartTooltip();hideAnalyticsGoalProjectionCursor()}});
+})();
 function renderAnalyticsWeightTimeline(host,legend,rows,entries,unit,profileData,start,end){
  const series=[{key:"weight",label:"Observed weight",color:"#60a5fa"},{key:"trend",label:"Robust local trend",color:"#34d399"},...(isPinkProfileActive()?[{key:"periodStarts",label:"Recorded period starts",color:"#d95783"}]:[])];
  const rawEntries=(Array.isArray(entries)?entries:[]).filter(entry=>validIsoDate(entry?.date)&&Number.isFinite(Number(entry.kg))&&Number(entry.kg)>0).slice().sort((a,b)=>a.date.localeCompare(b.date)||String(a.updatedAt||"").localeCompare(String(b.updatedAt||""))),uniqueEntries=analyticsUniqueWeightMeasurements(rawEntries);
@@ -8971,7 +9326,7 @@ function renderAnalyticsWeightTimeline(host,legend,rows,entries,unit,profileData
  let grid="";for(let i=0;i<=4;i++){const y=T+i*plotH/4,value=hi-i*(hi-lo)/4;grid+=`<line x1="${L}" y1="${y}" x2="${W-R}" y2="${y}" stroke="#2b394e"/><text x="${L-8}" y="${y+4}" text-anchor="end">${formatWeightDisplay(value)}</text>`}
  const rawVisible=analyticsSeriesOn("weightCycle","weight"),rawDots=rawVisible?rawEntries.map(entry=>{const value=kgToWeight(Number(entry.kg),unit);return `<circle cx="${xDay(entry.date)}" cy="${yVal(value)}" r="4.2" fill="#60a5fa" stroke="#0b1320" stroke-width="2"><title>${entry.date}: ${formatWeightDisplay(value)} ${unit} · original recorded measurement</title></circle>`}).join(""):"";
  const trendPoints=trend.filter(point=>analyticsSeriesOn("weightCycle","trend")),trendSegments=analyticsSplitWeightSeries(trendPoints,14),trendLine=trendSegments.filter(segment=>segment.length>1).map(segment=>`<polyline points="${segment.map(point=>`${xDay(point.date)},${yVal(point.value)}`).join(" ")}" fill="none" stroke="#34d399" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>`).join(""),trendDots=trendSegments.flatMap(segment=>segment.length===1?segment:[]).map(point=>`<circle cx="${xDay(point.date)}" cy="${yVal(point.value)}" r="4" fill="#34d399"><title>${point.date}: robust local trend</title></circle>`).join("");
- const movingSegments=analyticsSplitWeightSeries(movingPoints,14),movingLine=movingSegments.filter(segment=>segment.length>1).map(segment=>`<polyline points="${segment.map(point=>`${xDay(point.date)},${yVal(point.value)}`).join(" ")}" fill="none" stroke="#f59e0b" stroke-width="2.6" stroke-dasharray="6 4" stroke-linecap="round" stroke-linejoin="round"/>`).join(""),movingDots=movingPoints.map(point=>`<circle cx="${xDay(point.date)}" cy="${yVal(point.value)}" r="2.8" fill="#f59e0b"><title>${point.date}: ${formatWeightDisplay(point.value)} ${unit} · 7-measurement moving average</title></circle>`).join("");
+ const movingSegments=analyticsSplitWeightSeries(movingPoints,14),movingLine=movingSegments.filter(segment=>segment.length>1).map(segment=>`<polyline points="${segment.map(point=>`${xDay(point.date)},${yVal(point.value)}`).join(" ")}" fill="none" stroke="#f59e0b" stroke-width="2.6" stroke-dasharray="6 4" stroke-linecap="round" stroke-linejoin="round"/>`).join(""),movingDots=movingPoints.map(point=>`<circle cx="${xDay(point.date)}" cy="${yVal(point.value)}" r="2.8" fill="#f59e0b"><title>${point.date}: ${formatWeightDisplay(point.value)} ${unit} · 7-measurement moving ${analyticsCentreWord(false)}</title></circle>`).join("");
  const periodDates=isPinkProfileActive()?analyticsObservedPeriodStartDates(profileData).filter(date=>date>=minD&&date<=maxD):[],periodMarkers=analyticsSeriesOn("weightCycle","periodStarts")?periodDates.map(date=>`<line x1="${xDay(date)}" y1="${T}" x2="${xDay(date)}" y2="${H-B+2}" stroke="#d95783" stroke-width="1.5" stroke-dasharray="3 4" opacity=".8"><title>Recorded period start: ${date}</title></line>`).join(""):"";
  const tickDates=span<=3?Array.from({length:span+1},(_,i)=>addIsoDays(minD,i)):[minD,addIsoDays(minD,Math.round(span/2)),maxD],ticks=[...new Set(tickDates)].map((date,index,all)=>`<text x="${xDay(date)}" y="${H-13}" text-anchor="${index===0?"start":index===all.length-1?"end":"middle"}">${formatShortDate(date)}</text>`).join("");
  // Shaded band: the trend ± the typical scatter of measurements around it (1.4826 × the
@@ -8980,7 +9335,7 @@ function renderAnalyticsWeightTimeline(host,legend,rows,entries,unit,profileData
  const spread=analyticsWeightTrendSpread(trendPoints,uniqueEntries,unit),bandSegments=analyticsSplitWeightSeries(spread,14).filter(segment=>segment.length>1),band=bandSegments.map(segment=>`<polygon class="analytics-weight-band" points="${segment.map(p=>`${xDay(p.date)},${yVal(p.value+p.spread)}`).join(" ")} ${segment.slice().reverse().map(p=>`${xDay(p.date)},${yVal(p.value-p.spread)}`).join(" ")}" fill="#34d399" opacity=".13"><title>Typical day-to-day scale variation around the trend</title></polygon>`).join("");
  const lastTrend=trendPoints[trendPoints.length-1],endLabel=lastTrend?`<text class="analytics-end-label" x="${Math.min(W-R,xDay(lastTrend.date))}" y="${Math.max(T+10,yVal(lastTrend.value)-12)}" text-anchor="end" fill="#34d399" style="fill:#34d399">${formatWeightDisplay(lastTrend.value)} ${unit}${Number.isFinite(lastTrend.slopeKgPerWeek)?` · ${analyticsFormatSigned(kgToWeight(lastTrend.slopeKgPerWeek,unit),1,` ${unit}/wk`)}`:""}</text>`:"";
  host.innerHTML=`<svg class="tracking-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Observed weight measurements and robust local trend${periodDates.length?" with recorded period-start markers":""}"${analyticsRangeBrushAttributes(minD,span,L,W-R,"round")}>${band}${grid}${periodMarkers}${rawDots}${trendLine}${trendDots}${movingLine}${movingDots}${endLabel}${ticks}<text x="${W-R}" y="12" text-anchor="end">${unit}</text></svg>`;
- legend.innerHTML=series.map(item=>analyticsLegendButton("weightCycle",item)).join("")+(trend.length?'<span class="tracking-legend-item tracking-legend-note"><i class="tracking-legend-swatch" style="background:#34d39940"></i>Shaded: typical day-to-day variation · trend breaks over 14-day gaps</span>':'<span class="tracking-legend-item tracking-legend-note">The trend appears after 5 weigh-ins within 28 days</span>')+(movingPoints.length?'<span class="tracking-legend-item"><i class="tracking-legend-swatch" style="background:#f59e0b"></i>7-measurement moving avg</span>':"");
+ legend.innerHTML=series.map(item=>analyticsLegendButton("weightCycle",item)).join("")+(trend.length?'<span class="tracking-legend-item tracking-legend-note"><i class="tracking-legend-swatch" style="background:#34d39940"></i>Shaded: typical day-to-day variation · trend breaks over 14-day gaps</span>':'<span class="tracking-legend-item tracking-legend-note">The trend appears after 5 weigh-ins within 28 days</span>')+(movingPoints.length?`<span class="tracking-legend-item"><i class="tracking-legend-swatch" style="background:#f59e0b"></i>7-measurement moving ${analyticsUseMedian?"median":"avg"}</span>`:"");
  attachAnalyticsChartInteractions(host);animateAnalyticsChartElements(host);
 }
 // Long method text goes behind an (i) beside a one-line summary instead of filling the card (DEC-058).
@@ -9110,9 +9465,9 @@ function clearCycleHistory(){if(!cycleEntries.length){showToast("No cycle record
 function renderCycleScreen(){
  const iudSwitch=document.getElementById("cycleHormonalIud");if(iudSwitch)iudSwitch.checked=hormonalIudEnabled();
  renderCyclePhaseMatchedWeights();
- const starts=cycleStarts(),lengths=starts.slice(1).map((e,i)=>({date:e.date,days:dayDifference(starts[i].date,e.date)})).filter(x=>x.days>0&&x.days<100),average=lengths.length?lengths.reduce((s,x)=>s+x.days,0)/lengths.length:null;
+ const starts=cycleStarts(),lengths=starts.slice(1).map((e,i)=>({date:e.date,days:dayDifference(starts[i].date,e.date)})).filter(x=>x.days>0&&x.days<100),average=analyticsCentre(lengths.map(x=>x.days));
  document.getElementById("cycleStartCount").textContent=starts.length+(starts.length===1?" period start":" period starts");
- document.getElementById("cycleStats").innerHTML=`<div class="tracking-stat"><div class="label">Period starts</div><div class="value">${starts.length}</div></div><div class="tracking-stat"><div class="label">Average cycle</div><div class="value">${average==null?"—":fmt(average)+" days"}</div></div>`;
+ document.getElementById("cycleStats").innerHTML=`<div class="tracking-stat"><div class="label">Period starts</div><div class="value">${starts.length}</div></div><div class="tracking-stat"><div class="label">${analyticsCentreWord()} cycle</div><div class="value">${average==null?"—":fmt(average)+" days"}</div></div>`;
  document.getElementById("cycleEntryCount").textContent=cycleEntries.length+(cycleEntries.length===1?" entry":" entries");
  const history=[...cycleEntries].sort((a,b)=>b.date.localeCompare(a.date));
  document.getElementById("cycleHistory").innerHTML=history.length?history.map(e=>`<div class="tracking-history-row"><div class="min-w-0"><div class="font-semibold">${new Date(e.date+"T12:00:00").toLocaleDateString(undefined,{month:"short",day:"numeric",year:"numeric"})}${e.periodStart?' · <span class="cycle-history-start">Period day 1</span>':""}</div><div class="text-xs muted mt-1">${escapeHTML((e.flow||"none").replace(/^./,c=>c.toUpperCase()))}${e.symptoms?.length?" · "+escapeHTML(e.symptoms.join(", ")):""}${e.notes?" · "+escapeHTML(e.notes):""}</div></div><div class="tracking-history-actions"><button onclick="editCycleEntry('${escapeHTML(e.id)}')">Edit</button><button onclick="deleteCycleEntry('${escapeHTML(e.id)}')" class="text-red-300">Delete</button></div></div>`).join(""):'<div class="text-center muted py-5">No cycle days logged yet.</div>';
@@ -9205,10 +9560,11 @@ function validateFullBackup(backup){
   totalChars+=key.length+value.length;
   if(totalChars>12*1024*1024)throw new Error("The backup is too large to restore safely.");
  }
- const expectArray=[STORAGE_KEY,"macrotrack_saved_foods_v1","macrotrack_recent_foods_v1",WEIGHT_KEY,CYCLE_KEY,WORKOUT_TYPES_KEY,WORKOUT_ENTRIES_KEY,LOGGING_QUALITY_KEY,LIFE_CONTEXT_KEY,DAILY_ACTIVITY_KEY,DAILY_RATINGS_KEY,DIAG_KEY];
+ const expectArray=[STORAGE_KEY,MY_FOODS_KEY,WEIGHT_KEY,CYCLE_KEY,WORKOUT_TYPES_KEY,WORKOUT_ENTRIES_KEY,LOGGING_QUALITY_KEY,LIFE_CONTEXT_KEY,DAILY_ACTIVITY_KEY,DAILY_RATINGS_KEY,DIAG_KEY];
  for(const key of expectArray){if(storage[key]!==undefined){let value;try{value=JSON.parse(storage[key])}catch{throw new Error("The backup contains damaged data ("+key+").")};if(!Array.isArray(value))throw new Error("The backup contains an invalid list ("+key+").")}}
+ if(storage[MY_FOODS_KEY]!==undefined){const rows=JSON.parse(storage[MY_FOODS_KEY]);if(rows.length>5000||rows.some(row=>!row||typeof row!=="object"||Array.isArray(row)||typeof row.name!=="string"||row.id==null))throw new Error("The backup contains an invalid My foods list.")}
  if(storage[LOGGING_QUALITY_KEY]!==undefined){const rows=JSON.parse(storage[LOGGING_QUALITY_KEY]),ids=new Set();if(rows.length>100000)throw new Error("The backup contains too many logging-quality events.");for(const row of rows){if(!loggingQualityEventIsValid(row)||ids.has(row.id))throw new Error("The backup contains an invalid or duplicate logging-quality event.");ids.add(row.id)}}
- if(storage[ENERGY_MODEL_INPUTS_KEY]!==undefined){let value;try{value=JSON.parse(storage[ENERGY_MODEL_INPUTS_KEY])}catch{throw new Error("The backup contains damaged energy-model inputs.")};if(!energyModelInputsStorageIsValid(value))throw new Error("The backup contains invalid energy-model inputs.")}
+ if(storage[ENERGY_MODEL_INPUTS_KEY]!==undefined){let value;try{value=JSON.parse(storage[ENERGY_MODEL_INPUTS_KEY])}catch{throw new Error("The backup contains damaged energy-model inputs.")};if(!energyModelInputsStorageIsValid(value))throw new Error("The backup contains invalid energy-model inputs.");storage[ENERGY_MODEL_INPUTS_KEY]=JSON.stringify(upgradeEnergyModelInputs(value))}
  for(const key of [GOAL_KEY,"macrotrack_online_search_cache_v3","macrotrack_online_search_cache_v5"]){if(storage[key]!==undefined){let value;try{value=JSON.parse(storage[key])}catch{throw new Error("The backup contains damaged settings ("+key+").")};if(!value||typeof value!=="object"||Array.isArray(value))throw new Error("The backup contains invalid settings ("+key+").")}}
  const workoutTypeIds=new Set();
  if(storage[WORKOUT_TYPES_KEY]!==undefined){let rows;try{rows=JSON.parse(storage[WORKOUT_TYPES_KEY])}catch{throw new Error("The backup contains damaged workout types.")};for(const row of rows){if(!row||typeof row.id!=="string"||!row.id||row.id.length>100||typeof row.name!=="string"||!row.name.trim()||row.name.length>32||workoutTypeIds.has(row.id))throw new Error("The backup contains an invalid workout type.");if(!WORKOUT_ICON_OPTIONS.includes(row.icon))row.icon=(row.id==="leg_day"&&row.name.trim().toLowerCase()==="leg day")?"sketch-barbell-squat":"activity";workoutTypeIds.add(row.id)}storage[WORKOUT_TYPES_KEY]=JSON.stringify(rows)}
@@ -9236,7 +9592,7 @@ async function importFullBackup(event){
   try{backup=JSON.parse(text)}catch{throw new Error("The selected file is not valid JSON.")}
   const checked=validateFullBackup(backup);
   const date=checked.exportedAt?new Date(checked.exportedAt).toLocaleString():"unknown date";
-  const message="Restore this MacroTrack backup?\n\nBackup date: "+date+"\nCreated by app version: "+checked.appVersion+"\nStored items: "+checked.count+"\n\nThis will REPLACE all MacroTrack data and settings currently stored in this browser, including food logs, saved foods, weight and cycle history, goals, and API access settings. Other websites' browser data will not be affected.\n\nOnly continue if this is your backup and you trust the file.";
+  const message="Restore this MacroTrack backup?\n\nBackup date: "+date+"\nCreated by app version: "+checked.appVersion+"\nStored items: "+checked.count+"\n\nThis will REPLACE all MacroTrack data and settings currently stored in this browser, including food logs, My foods, weight and cycle history, goals, and API access settings. Other websites' browser data will not be affected.\n\nOnly continue if this is your backup and you trust the file.";
   if(!confirm(message))return;
   const previous=getMacroTrackStorageSnapshot();
   try{
@@ -9519,7 +9875,7 @@ function closeCloudBackupPasswordChange(){
  const panel=document.getElementById("cloudBackupChangePanel");if(panel)panel.classList.add("hidden");
  for(const id of ["cloudBackupPasswordChange","cloudBackupPasswordChangeConfirm"]){const input=document.getElementById(id);if(input)input.value=""}
 }
-function cloudBackupEnabled(){return macroTrackIsolatedStorage.getItem(CLOUD_BACKUP_ENABLED_KEY)==="true"}
+function cloudBackupEnabled(){return !window.MACROTRACK_ISOLATED_COPY&&macroTrackIsolatedStorage.getItem(CLOUD_BACKUP_ENABLED_KEY)==="true"}
 function isSharedOwnerInstallation(){
  const ownerProfile=sharedWorkspaceState?.profiles?.find(p=>p.theme==="blue")||sharedWorkspaceState?.profiles?.[0];
  return Boolean(sharedDeviceToken&&sharedDeviceProfileId&&ownerProfile?.id===sharedDeviceProfileId);
@@ -9536,7 +9892,7 @@ function getCloudWorkerConfig(){
  return {workerUrl,appToken,usesDeviceToken:Boolean(sharedDeviceToken),isOwnerInstallation:isSharedOwnerInstallation()};
 }
 async function cloudWorkerRequest(path,options={}){
- if(window.MACROTRACK_ISOLATED_COPY)throw new Error("Cloud services are disabled in this isolated copy.");
+ if(window.MACROTRACK_ISOLATED_COPY)throw new Error("Cloud services are disabled in this isolated offline copy.");
  const cfg=getCloudWorkerConfig();if(!cfg)throw new Error("Connect this installation to the shared workspace or configure its Worker URL and private app access code first. AI food search does not need to be enabled for shared-workspace access.");
  if(path.startsWith("/backup/")&&!canUseCloudBackupOnThisInstallation())throw new Error("Cloud backups are available only from an owner-profile installation. This partner installation can still synchronize shared data and use AI food search.");
  const headers=new Headers(options.headers||{});headers.set("Authorization","Bearer "+cfg.appToken);
@@ -9803,8 +10159,7 @@ async function cloudBackupNow(options={}){
  }
 }
 function scheduleCloudBackup(delay=CLOUD_BACKUP_DEBOUNCE_MS,options={}){
- if(window.MACROTRACK_ISOLATED_COPY)return;
- if(!cloudBackupEnabled())return;cloudBackupPending=true;try{macroTrackIsolatedStorage.setItem(CLOUD_BACKUP_DIRTY_KEY,"1")}catch{}
+ if(window.MACROTRACK_ISOLATED_COPY||!cloudBackupEnabled())return;cloudBackupPending=true;try{macroTrackIsolatedStorage.setItem(CLOUD_BACKUP_DIRTY_KEY,"1")}catch{}
  if(!cloudBackupKey){renderCloudBackupStatus();return}
  if(sharedSyncHasPriority()){
   setCloudBackupStatus("Automatic backup is queued behind shared-profile sync. Your changes are saved locally.");
@@ -9950,7 +10305,6 @@ async function restoreCloudBackup(id){
  }catch(error){recordDiagnostic("cloud_backup_restore_failed",{message:error.message||String(error)});showToast(error.message||"Could not restore cloud backup.");setCloudBackupStatus(error.message||"Cloud restore failed.",true)}
 }
 async function initCloudBackup(){
- if(window.MACROTRACK_ISOLATED_COPY){renderCloudBackupStatus();renderCloudBackupControls();return false;}
  if(cloudBackupInitPromise)return cloudBackupInitPromise;
  cloudBackupInitPromise=(async()=>{
   try{const record=await readCloudKeyRecord();if(record?.key&&record?.salt){cloudBackupKeyRecord=record;cloudBackupKey=record.key}}catch(error){recordDiagnostic("cloud_key_store_unavailable",{message:error.message||String(error)})}
@@ -9969,30 +10323,30 @@ async function initCloudBackup(){
 }
 
 function exportCSV(){
- const hasEnergyModelInputs=energyModelInputs.ageYears!==null||energyModelInputs.heightCm!==null||energyModelInputs.modelSexParameterization!==null||energyModelInputs.physicalActivityLevel!==null||energyModelInputs.initialBodyFatPercent!==null||energyModelInputs.measuredRestingMetabolicRateKcalPerDay!==null||energyModelInputs.baselineCarbohydrateEnergyFraction!==0.5||energyModelInputs.updatedAt!==null;
+ const hasEnergyModelInputs=energyModelInputs.ageYears!==null||energyModelInputs.heightCm!==null||energyModelInputs.modelSexParameterization!==null||energyModelInputs.initialBodyFatPercent!==null||energyModelInputs.measuredRestingMetabolicRateKcalPerDay!==null||energyModelInputs.baselineCarbohydrateEnergyFraction!==0.5||energyModelInputs.updatedAt!==null;
  if(!foods.length&&!weightEntries.length&&!cycleEntries.length&&!workoutEntries.length&&!loggingQualityEvents.length&&!hasEnergyModelInputs){showToast("No nutrition, weight, cycle, workout, logging-quality history, or model inputs to export.");return}
- const sortedDates=new Set([...foods.map(f=>f.date),...weightEntries.map(w=>w.date),...cycleEntries.map(c=>c.date),...workoutEntries.map(w=>w.date),...loggingQualityEvents.map(row=>row?.date)].filter(validIsoDate));
+ const sortedDates=new Set([...foods.map(f=>f.date),...weightEntries.filter(w=>w?.isSynthetic!==true&&w?.syntheticType!=="linear_interpolation").map(w=>w.date),...cycleEntries.map(c=>c.date),...workoutEntries.map(w=>w.date),...loggingQualityEvents.map(row=>row?.date)].filter(validIsoDate));
  const dailyRows=[...sortedDates].sort().map(date=>{
-  const dayFoods=foods.filter(f=>f.date===date),w=weightEntries.find(x=>x.date===date&&!analyticsIsSyntheticWeightEntry(x)),c=cycleEntries.find(x=>x.date===date),workout=workoutForDate(date);
+  const dayFoods=foods.filter(f=>f.date===date),w=weightEntries.find(x=>x.date===date&&x.isSynthetic!==true&&x.syntheticType!=="linear_interpolation"),c=cycleEntries.find(x=>x.date===date),workout=workoutForDate(date);
   const hasFood=dayFoods.length>0,sum=key=>hasFood?dayFoods.reduce((n,f)=>n+(Number(f[key])||0),0):"";const sodium=hasFood?dayFoods.reduce((n,f)=>n+(f.sodium!=null?Number(f.sodium)||0:(Number(f.salt)||0)*400),0):"",salt=hasFood?dayFoods.reduce((n,f)=>n+(f.salt!=null?Number(f.salt)||0:(Number(f.sodium)||0)/400),0):"";const starts=cycleStarts().filter(x=>x.date<=date),lastStart=starts[starts.length-1],estimate=getCycleEstimateForDate(date);
-  return [date,sum("calories"),sum("carbs"),sum("fat"),sum("protein"),sum("fiber"),sum("sugar"),sum("satFat"),sum("polyFat"),sum("monoFat"),sum("transFat"),salt,sodium,sum("cholesterol"),sum("addedSugar"),sum("potassium"),sum("vitaminA"),sum("vitaminC"),sum("calcium"),sum("iron"),sum("vitaminD"),sum("sugarAlcohols"),sum("calciumMg"),w?Number(w.kg):"",w?Number(w.kg)/0.45359237:"",c?.flow||"",c?.periodStart?"Yes":"No",lastStart?dayDifference(lastStart.date,date)+1:"",estimate?.phase||"",estimate?.cycleDay??"",estimate?.ovulationDate||"",estimate?.confidence||"",estimate?.source||"",(c?.symptoms||[]).join("; "),c?.notes||"",workout?.type?.name||"",workout?.type?.icon||"",getLoggingCompleteness(date),getLoggingCalibrationDecision(date),...csvDayQualityCells(dayFoods,date)];
+  return [date,sum("calories"),sum("carbs"),sum("fat"),sum("protein"),sum("fiber"),sum("sugar"),sum("satFat"),sum("polyFat"),sum("monoFat"),sum("transFat"),salt,sodium,sum("cholesterol"),sum("addedSugar"),sum("potassium"),sum("vitaminA"),sum("vitaminC"),sum("calcium"),sum("iron"),w?Number(w.kg):"",w?Number(w.kg)/0.45359237:"",c?.flow||"",c?.periodStart?"Yes":"No",lastStart?dayDifference(lastStart.date,date)+1:"",estimate?.phase||"",estimate?.cycleDay??"",estimate?.ovulationDate||"",estimate?.confidence||"",estimate?.source||"",(c?.symptoms||[]).join("; "),c?.notes||"",workout?.type?.name||"",workout?.type?.icon||"",getLoggingCompleteness(date),getLoggingCalibrationDecision(date),...csvDayQualityCells(dayFoods,date)];
  });
- const dailyHeaders=["Date","Calories (kcal)","Carbs (g)","Fat (g)","Protein (g)","Fiber (g)","Total sugars (g)","Saturated fat (g)","Polyunsaturated fat (g)","Monounsaturated fat (g)","Trans fat (g)","Salt (g)","Sodium (mg)","Cholesterol (mg)","Added sugars (g)","Potassium (mg)","Vitamin A (% DV)","Vitamin C (% DV)","Calcium (% DV)","Iron (% DV)","Vitamin D (% DV)","Sugar alcohols (g)","Calcium (mg)","Weight (kg)","Weight (lb)","Bleeding flow","Period start","Cycle day from last logged start","Estimated cycle phase","Estimated cycle day","Estimated ovulation date","Estimate confidence","Phase basis","Symptoms","Cycle notes","Workout type","Workout icon","Diary completeness","Future calibration decision",...csvDayQualityHeaders()];
- const foodHeaders=["Date","Food","Brand","Serving size","Portion logged","Calories (kcal)","Carbs (g)","Fat (g)","Protein (g)","Salt (g)","Sodium (mg)","Fiber (g)","Total sugars (g)","Saturated fat (g)","Cholesterol (mg)","Added sugars (g)","Potassium (mg)","Polyunsaturated fat (g)","Monounsaturated fat (g)","Trans fat (g)","Vitamin A (% DV)","Vitamin C (% DV)","Calcium (% DV)","Iron (% DV)","Vitamin D (% DV)","Sugar alcohols (g)","Calcium (mg)","Source quantity","Source unit"];
- const foodRows=foods.map(f=>[f.date,f.name,f.brand||"",f.serving||"",f.portionLabel||f.multiplier,f.calories,f.carbs,f.fat,f.protein,f.salt??(Number(f.sodium||0)/400),f.sodium??(Number(f.salt||0)*400),f.fiber,f.sugar,f.satFat,f.cholesterol,f.addedSugar,f.potassium,f.polyFat,f.monoFat,f.transFat,f.vitaminA,f.vitaminC,f.calcium,f.iron,f.vitaminD,f.sugarAlcohols,f.calciumMg,f.sourceQuantity,f.sourceUnit]);
- const weightRows=[...weightEntries].sort((a,b)=>a.date.localeCompare(b.date)).map(w=>[w.date,w.kg,kgToWeight(w.kg,"lb"),w.valueAtEntry,w.unitAtEntry,w.note||"",analyticsIsSyntheticWeightEntry(w)?"Yes":"No",w.syntheticType||""]);
+ const dailyHeaders=["Date","Calories (kcal)","Carbs (g)","Fat (g)","Protein (g)","Fiber (g)","Total sugars (g)","Saturated fat (g)","Polyunsaturated fat (g)","Monounsaturated fat (g)","Trans fat (g)","Salt (g)","Sodium (mg)","Cholesterol (mg)","Added sugars (g)","Potassium (mg)","Vitamin A (% DV)","Vitamin C (% DV)","Calcium (% DV)","Iron (% DV)","Weight (kg)","Weight (lb)","Bleeding flow","Period start","Cycle day from last logged start","Estimated cycle phase","Estimated cycle day","Estimated ovulation date","Estimate confidence","Phase basis","Symptoms","Cycle notes","Workout type","Workout icon","Diary completeness","Future calibration decision",...csvDayQualityHeaders()];
+ const foodHeaders=["Date","Food","Brand","Serving size","Portion logged","Calories (kcal)","Carbs (g)","Fat (g)","Protein (g)","Salt (g)","Sodium (mg)","Fiber (g)","Total sugars (g)","Saturated fat (g)","Cholesterol (mg)","Added sugars (g)","Potassium (mg)","Polyunsaturated fat (g)","Monounsaturated fat (g)","Trans fat (g)","Vitamin A (% DV)","Vitamin C (% DV)","Calcium (% DV)","Iron (% DV)"];
+ const foodRows=foods.map(f=>[f.date,f.name,f.brand||"",f.serving||"",f.portionLabel||f.multiplier,f.calories,f.carbs,f.fat,f.protein,f.salt??(Number(f.sodium||0)/400),f.sodium??(Number(f.salt||0)*400),f.fiber,f.sugar,f.satFat,f.cholesterol,f.addedSugar,f.potassium,f.polyFat,f.monoFat,f.transFat,f.vitaminA,f.vitaminC,f.calcium,f.iron]);
+ const weightRows=[...weightEntries].sort((a,b)=>a.date.localeCompare(b.date)).map(w=>[w.date,w.kg,kgToWeight(w.kg,"lb"),w.valueAtEntry,w.unitAtEntry,w.note||"",w.isSynthetic===true||w.syntheticType==="linear_interpolation"?"Yes":"No",w.syntheticType||""]);
  const cycleRows=[...cycleEntries].sort((a,b)=>a.date.localeCompare(b.date)).map(c=>[c.date,c.flow||"none",c.periodStart?"Yes":"No",(c.symptoms||[]).join("; "),c.notes||""]);
  const workoutRows=[...workoutEntries].sort((a,b)=>a.date.localeCompare(b.date)).map(w=>{const type=workoutTypeById(w.typeId);return [w.date,type?.name||"Archived workout",type?.icon||""]});
  const loggingQualityRows=[...loggingQualityEvents].sort((a,b)=>loggingQualityEventOrder(a,b)).map(row=>[row.id,row.date,row.type,row.status||"",row.decision||"",row.sourceFingerprint||"",row.flagCode||"",row.flagKey||"",row.ruleVersion||"",row.reviewed===undefined?"":String(row.reviewed),row.createdAt||"",row.updatedAt||""]);
- const modelInputRows=[[energyModelInputs.schemaVersion,energyModelInputs.ageYears??"",energyModelInputs.heightCm??"",energyModelInputs.modelSexParameterization||"",energyModelInputs.physicalActivityLevel??"",energyModelInputs.initialBodyFatPercent??"",energyModelInputs.initialBodyFatMeasurementDate||"",energyModelInputs.measuredRestingMetabolicRateKcalPerDay??"",energyModelInputs.measuredRestingMetabolicRateDate||"",energyModelInputs.baselineCarbohydrateEnergyFraction,energyModelInputs.updatedAt||""]];
+ const modelInputRows=[[energyModelInputs.schemaVersion,energyModelInputs.ageYears??"",energyModelInputs.heightCm??"",energyModelInputs.modelSexParameterization||"",energyModelInputs.initialBodyFatPercent??"",energyModelInputs.initialBodyFatMeasurementDate||"",energyModelInputs.measuredRestingMetabolicRateKcalPerDay??"",energyModelInputs.measuredRestingMetabolicRateDate||"",energyModelInputs.baselineCarbohydrateEnergyFraction,energyModelInputs.updatedAt||""]];
  const files=[
   {name:"daily-summary.csv",content:makeCsv(dailyHeaders,dailyRows)},
   {name:"food-entries.csv",content:makeCsv(foodHeaders,foodRows)},
-  {name:"weight-entries.csv",content:makeCsv(["Date","Weight (kg)","Weight (lb)","Entered value","Entered unit","Note","Synthetic interpolation","Synthetic type"],weightRows)},
+  {name:"weight-entries.csv",content:makeCsv(["Date","Weight (kg)","Weight (lb)","Entered value","Entered unit","Note","Synthetic (not measured)","Synthetic type"],weightRows)},
   {name:"cycle-entries.csv",content:makeCsv(["Date","Bleeding","Period start","Symptoms","Notes"],cycleRows)},
   {name:"workout-entries.csv",content:makeCsv(["Date","Workout type","Workout icon"],workoutRows)},
   {name:"logging-quality.csv",content:makeCsv(["Event ID","Date","Event type","Completeness status","Calibration decision","Diary source fingerprint","Flag code","Flag key","Rule version","Reviewed","Created at","Updated at"],loggingQualityRows)},
-  {name:"energy-model-inputs.csv",content:makeCsv(["Schema version","Age at simulation start (years)","Height (cm)","Equation sex parameterization","Physical activity level","Initial body fat (%)","Initial body-fat measurement date","Measured resting metabolic rate (kcal/day)","Measured RMR date","Baseline carbohydrate energy fraction","Updated at"],modelInputRows)},
+  {name:"energy-model-inputs.csv",content:makeCsv(["Schema version","Age (years)","Height (cm)","Equation sex parameterization","Initial body fat (%)","Initial body-fat measurement date","Measured resting metabolic rate (kcal/day)","Measured RMR date","Baseline carbohydrate energy fraction","Updated at"],modelInputRows)},
   {name:"README.txt",content:"MacroTrack complete data export\r\n\r\nAll files are CSV and can be opened in Excel or imported into Google Sheets.\r\n\r\ndaily-summary.csv: one row per date with daily nutrition totals, weight, cycle fields, workout category, explicit diary completeness and future calibration decision.\r\nfood-entries.csv: individual food diary entries.\r\nweight-entries.csv: individual weight measurements in kg and lb.\r\ncycle-entries.csv: cycle day records, bleeding, period-start markers, symptoms, and notes.\r\nworkout-entries.csv: gym attendance dates and the workout category/icon recorded for each date.\r\nlogging-quality.csv: append-only audit events for completeness declarations, review acknowledgements and reversible future-calibration decisions. Automated flags are derived from source diary records and are not exported as permanent findings.\r\nenergy-model-inputs.csv: optional profile-specific physiological parameters supplied for a future adult forward simulation. Manually entered body-fat and measured-RMR values include their measurement dates. Starting weight is not stored here; it must be supplied separately for each simulation, and any manual measurement date must match that starting-weight date.\r\n\r\nWeight is stored in kilograms internally. Cycle day is counted from the latest period start that you explicitly marked. Nutrition columns are blank on dates with no food entries; an unrecorded nutrient on a day with food entries contributes zero to the app total. Estimated cycle phase and ovulation dates are included in daily-summary.csv when enough period-start history exists. These are calendar estimates only and do not confirm ovulation.\r\n"}
  ];
  const blob=zipCsvFiles(files),url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="MacroTrack-Complete-Export-"+today()+".zip";document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1600);showToast("Complete data export downloaded.");
@@ -10011,9 +10365,10 @@ const SHARED_SYNC_DIRTY_KEY = "macrotrack_shared_sync_dirty_v1";
 const SHARED_DEVICE_ID_KEY = "macrotrack_shared_device_id_v1";
 // Diary, goals, weight, cycle data and profile-specific preferences belong to one
 // profile only. Appearance is intentionally device-local so both profiles use the
-// same light/dark choice on a given installation. Saved/recent foods are shared.
+// same light/dark choice on a given installation. My foods belong to one profile;
+// meals are shared by both profiles.
 const SHARED_PROFILE_KEYS = [
- STORAGE_KEY, GOAL_KEY, WEIGHT_KEY, CYCLE_KEY, WORKOUT_TYPES_KEY, WORKOUT_ENTRIES_KEY, LOGGING_QUALITY_KEY, ENERGY_MODEL_INPUTS_KEY, LIFE_CONTEXT_KEY, DAILY_ACTIVITY_KEY, DAILY_RATINGS_KEY,
+ STORAGE_KEY, MY_FOODS_KEY, GOAL_KEY, WEIGHT_KEY, CYCLE_KEY, WORKOUT_TYPES_KEY, WORKOUT_ENTRIES_KEY, LOGGING_QUALITY_KEY, ENERGY_MODEL_INPUTS_KEY, LIFE_CONTEXT_KEY, DAILY_ACTIVITY_KEY, DAILY_RATINGS_KEY,
  "macrotrack_weight_unit_v1", "macrotrack_cycle_estimate_refreshed_at_v1",
  "macrotrack_gemini_enabled_v1", "macrotrack_gemini_worker_url_v1", LABEL_READER_MODE_KEY,
  ANALYTICS_FILTERS_KEY
@@ -10024,7 +10379,7 @@ const SHARED_PROFILE_KEYS = [
 const OPAQUE_PROFILE_STORAGE_EXCLUSIONS = new Set([
  APPEARANCE_KEY, "macrotrack_active_profile_theme_v1", HOME_PROFILE_SWIPE_KEY, HOME_DATE_EDGE_SWIPE_KEY, DIARY_ENTRY_ANIMATION_KEY,
  DAY_STATUS_PLACEMENT_KEY, DAY_STATUS_CALENDAR_COLORS_KEY, ...Object.values(ANALYTICS_CHART_GESTURE_KEYS),
- "macrotrack_saved_foods_v1", "macrotrack_recent_foods_v1", RECENT_FOOD_TOMBSTONES_KEY, MEALS_KEY,
+ ...LEGACY_FOOD_KEYS, MEALS_KEY,
  ANALYTICS_VIEW_PREFERENCES_KEY, "macrotrack_weight_chart_unit_v1", "macrotrack_food_search_market_override_v1",
  "macrotrack_fdc_key_v1", "macrotrack_gemini_app_token_v1", "macrotrack_gemini_connection_test_v1",
  "macrotrack_gemini_scan_usage_local_v1", "macrotrack_usda_portions_session_v1", FOOD_SEARCH_PENDING_KEY,
@@ -10042,8 +10397,6 @@ function isOpaqueProfileStorageKey(key){
  "macrotrack_gemini_enabled_v1", "macrotrack_gemini_worker_url_v1",
  LABEL_READER_MODE_KEY, "macrotrack_weight_unit_v1", ANALYTICS_FILTERS_KEY
  ];
-const SHARED_SAVED_FOODS_KEY = "sharedSavedFoods";
-const SHARED_RECENT_FOODS_KEY = "sharedRecentFoods";
 const SHARED_MEALS_KEY = "sharedMeals";
 let sharedWorkspaceState = null;
 let sharedWorkspaceKeyRaw = "";
@@ -10153,7 +10506,7 @@ function setProfileStorageSnapshot(storage={}) {
   try {
     for(const key of SHARED_PROFILE_KEYS)macroTrackIsolatedStorage.removeItem(key);
     for(const key of SHARED_PROFILE_KEYS)if(typeof storage[key]==="string")macroTrackIsolatedStorage.setItem(key,storage[key]);
- goals=loadGoals();foods=loadFoods();savedFoods=loadSavedFoods();recentFoods=loadRecentFoods();weightEntries=loadWeightEntries();cycleEntries=loadCycleEntries();loggingQualityEvents=loadLoggingQualityEvents();energyModelInputs=loadEnergyModelInputs();workoutTypes=loadWorkoutTypes();workoutEntries=loadWorkoutEntries();
+ goals=loadGoals();foods=loadFoods();myFoods=loadMyFoods();weightEntries=loadWeightEntries();cycleEntries=loadCycleEntries();loggingQualityEvents=loadLoggingQualityEvents();energyModelInputs=loadEnergyModelInputs();workoutTypes=loadWorkoutTypes();workoutEntries=loadWorkoutEntries();
  } finally { sharedProfileLoading=false; }
  renderLabelReaderToggle();
  }
@@ -10250,6 +10603,7 @@ function markCurrentProfileChanges() {
   profile.tombstones=profile.tombstones.filter(t=>Date.now()-Date.parse(t.deletedAt||0)<120*86400000).slice(-5000);
 }
 function mergeSharedArray(key,a,b,tombstones=[]) {
+  if(key===MY_FOODS_KEY)return mergeMyFoodLists(a,b,tombstones);
   const byId=new Map();
   for(const row of [...(Array.isArray(a)?a:[]),...(Array.isArray(b)?b:[])]){
     if(!row||row.id==null)continue;
@@ -10259,37 +10613,34 @@ function mergeSharedArray(key,a,b,tombstones=[]) {
   const deleted=new Map();
   for(const t of tombstones||[])if(t?.key===key&&t.id!=null){const id=String(t.id),stamp=Date.parse(t.deletedAt||0)||0;deleted.set(id,Math.max(deleted.get(id)||0,stamp));}
   for(const [id,row] of byId){if((deleted.get(id)||0)>=sharedRecordStamp(row)&&deleted.has(id))byId.delete(id);}
-  let result=[...byId.values()];
-  if(key==="macrotrack_recent_foods_v1"){
-    const dedup=new Map();
-    result.sort((x,y)=>sharedRecordStamp(y)-sharedRecordStamp(x)).forEach(row=>{const k=foodIdentityKey(row);if(!dedup.has(k))dedup.set(k,row)});
-    result=[...dedup.values()].slice(0,RECENT_FOODS_LIMIT);
-  }
-  return result;
+  return [...byId.values()];
 }
 function parseSharedFoodRows(value){
   try{const rows=typeof value==="string"?JSON.parse(value):value;return Array.isArray(rows)?rows:[]}catch{return []}
 }
-function mergeSharedFoodRows(a,b,kind="saved",tombstones=[]){
-  const byIdentity=new Map();
-  for(const row of [...parseSharedFoodRows(a),...parseSharedFoodRows(b)]){
-    if(!String(row?.name||"").trim())continue;
-    const key=foodIdentityKey(row);if(!key||key==="|")continue;
-    const old=byIdentity.get(key);
-    if(!old||sharedRecordStamp(row)>=sharedRecordStamp(old))byIdentity.set(key,row);
+// Before My foods, a shared space kept one saved-food list and one recent-food list
+// for both profiles. Each profile receives every one of those foods in its own My foods,
+// with usage counted from its own diary. Runs once; the old lists are then removed.
+function foldLegacyWorkspaceFoods(state){
+  if(!state||!Array.isArray(state.profiles))return false;
+  const saved=parseSharedFoodRows(state.sharedSavedFoods),recent=parseSharedFoodRows(state.sharedRecentFoods);
+  const hadLegacy="sharedSavedFoods" in state||"sharedRecentFoods" in state||"sharedFoodTombstones" in state||"sharedFoods" in state;
+  let changed=false;const now=new Date().toISOString();
+  for(const profile of state.profiles){
+    const storage=profile?.storage;if(!storage||typeof storage!=="object")continue;
+    const ownSaved=parseSharedFoodRows(storage[LEGACY_FOOD_KEYS[0]]),ownRecent=parseSharedFoodRows(storage[LEGACY_FOOD_KEYS[1]]);
+    const hadOwn=LEGACY_FOOD_KEYS.some(key=>key in storage);
+    for(const key of LEGACY_FOOD_KEYS)delete storage[key];
+    if(hadOwn)changed=true;
+    if(!saved.length&&!recent.length&&!ownSaved.length&&!ownRecent.length)continue;
+    const migrated=migrateLegacyFoodLists([...saved,...ownSaved],[...recent,...ownRecent],storage[STORAGE_KEY],state.sharedMeals||[]);
+    storage[MY_FOODS_KEY]=JSON.stringify(mergeMyFoodLists(parseSharedFoodRows(storage[MY_FOODS_KEY]),migrated,profile.tombstones||[]));
+    profile.storageUpdatedAt={...(profile.storageUpdatedAt||{}),[MY_FOODS_KEY]:now};
+    changed=true;
   }
-  if(kind==="saved"||kind==="recent"){
-    const deleted=new Map();
-    for(const t of tombstones||[])if(t?.collection===kind&&t.identity){
-      const stamp=Date.parse(t.deletedAt||0)||0;
-      deleted.set(t.identity,Math.max(deleted.get(t.identity)||0,stamp));
-    }
-    for(const [key,row] of byIdentity){
-      if(deleted.has(key)&&deleted.get(key)>=sharedRecordStamp(row))byIdentity.delete(key);
-    }
-  }
-  const rows=[...byIdentity.values()].sort((x,y)=>kind==="recent"?sharedRecordStamp(y)-sharedRecordStamp(x):String(x.name||"").localeCompare(String(y.name||"")));
-  return kind==="recent"?rows.slice(0,RECENT_FOODS_LIMIT):rows.slice(0,500);
+  for(const key of ["sharedSavedFoods","sharedRecentFoods","sharedFoodTombstones","sharedFoods"])delete state[key];
+  if(hadLegacy||state.foodCollectionsVersion!==2){state.foodCollectionsVersion=2;changed=true;}
+  return changed;
 }
 function mergeSharedMealRows(a,b,tombstones=[]){
   const byId=new Map();
@@ -10304,21 +10655,13 @@ function mergeSharedMealRows(a,b,tombstones=[]){
   return [...byId.values()].sort((x,y)=>sharedRecordStamp(y)-sharedRecordStamp(x)).slice(0,300);
 }
 function mergeSharedStates(a,b) {
-  if(!a)return sharedJsonCopy(b);
-  if(!b)return sharedJsonCopy(a);
+  // Either copy may predate My foods: give each profile its foods before merging.
+  if(a){a=sharedJsonCopy(a);foldLegacyWorkspaceFoods(a);}
+  if(b){b=sharedJsonCopy(b);foldLegacyWorkspaceFoods(b);}
+  if(!a)return b;
+  if(!b)return a;
   if(a.workspaceId!==b.workspaceId)throw new Error("These devices belong to different shared spaces.");
   const allProfiles=[...(a.profiles||[]),...(b.profiles||[])];
-  // Migrate legacy per-profile saved/recent lists into shared collections while
-  // merging, so a device still running an earlier app version cannot re-separate them.
-  const legacySaved=[],legacyRecent=[];
-  for(const profile of allProfiles){
-    legacySaved.push(...parseSharedFoodRows(profile?.storage?.["macrotrack_saved_foods_v1"]));
-    legacyRecent.push(...parseSharedFoodRows(profile?.storage?.["macrotrack_recent_foods_v1"]));
-  }
-  const foodTombstones=[...(a.sharedFoodTombstones||[]),...(b.sharedFoodTombstones||[])];
-  const foodTombstoneMap=new Map();
-  for(const t of foodTombstones){if(!t?.identity)continue;const prior=foodTombstoneMap.get(`${t.collection}|${t.identity}`);if(!prior||(Date.parse(t.deletedAt||0)>Date.parse(prior.deletedAt||0)))foodTombstoneMap.set(`${t.collection}|${t.identity}`,t)}
-  const retainedFoodTombstones=[...foodTombstoneMap.values()].filter(t=>t.collection==="recent"||Date.now()-(Date.parse(t.deletedAt||0)||0)<120*86400000).slice(-2000);
   const profilesMap=new Map();
   for(const profile of allProfiles){
     if(!profile?.id)continue;
@@ -10326,8 +10669,6 @@ function mergeSharedStates(a,b) {
     cleanProfile.storage=cleanProfile.storage||{};
     // Remove legacy per-profile appearance values; appearance now belongs only to this device.
     delete cleanProfile.storage[APPEARANCE_KEY];
-    delete cleanProfile.storage["macrotrack_saved_foods_v1"];
-    delete cleanProfile.storage["macrotrack_recent_foods_v1"];
     const old=profilesMap.get(profile.id);
     if(!old){profilesMap.set(profile.id,cleanProfile);continue;}
     const newest=(Date.parse(profile.updatedAt||0)||0)>=(Date.parse(old.updatedAt||0)||0)?cleanProfile:old;
@@ -10358,41 +10699,23 @@ function mergeSharedStates(a,b) {
     profilesMap.set(profile.id,{...sharedJsonCopy(newest),storage,storageUpdatedAt,tombstones:[...tombMap.values()]});
   }
   const profiles=[...profilesMap.values()].sort((x,y)=>x.theme===y.theme?x.id.localeCompare(y.id):(x.theme==="blue"?-1:1));
-  // The former generic shared food bank included every logged food. The new
-  // policy shares only saved-food templates and recent-food history.
-  const sharedFoods=[];
-  const sharedSavedFoods=mergeSharedFoodRows([...(a[SHARED_SAVED_FOODS_KEY]||[]),...(b[SHARED_SAVED_FOODS_KEY]||[]),...legacySaved],[],"saved",retainedFoodTombstones);
-  const sharedRecentFoods=mergeSharedFoodRows([...(a[SHARED_RECENT_FOODS_KEY]||[]),...(b[SHARED_RECENT_FOODS_KEY]||[]),...legacyRecent],[],"recent",retainedFoodTombstones);
   const mealTombstones=[...(a.sharedMealTombstones||[]),...(b.sharedMealTombstones||[])];
   const mealTombstoneMap=new Map();
   for(const marker of mealTombstones){if(marker?.id==null)continue;const id=String(marker.id),old=mealTombstoneMap.get(id);if(!old||(Date.parse(marker.deletedAt||0)>Date.parse(old.deletedAt||0)))mealTombstoneMap.set(id,marker);}
   const retainedMealTombstones=[...mealTombstoneMap.values()].filter(x=>Date.now()-(Date.parse(x.deletedAt||0)||0)<120*86400000).slice(-2000);
   const sharedMeals=mergeSharedMealRows([...(a[SHARED_MEALS_KEY]||[]),...(b[SHARED_MEALS_KEY]||[])],[],retainedMealTombstones);
-  return {format:"MacroTrack-shared-workspace",version:2,foodCollectionsVersion:1,workspaceId:a.workspaceId,createdAt:a.createdAt||b.createdAt,updatedAt:[a.updatedAt,b.updatedAt].filter(Boolean).sort().slice(-1)[0]||new Date().toISOString(),profiles,sharedFoods,sharedSavedFoods,sharedRecentFoods,sharedFoodTombstones:retainedFoodTombstones,sharedMeals,sharedMealTombstones:retainedMealTombstones};
+  return {format:"MacroTrack-shared-workspace",version:2,foodCollectionsVersion:2,workspaceId:a.workspaceId,createdAt:a.createdAt||b.createdAt,updatedAt:[a.updatedAt,b.updatedAt].filter(Boolean).sort().slice(-1)[0]||new Date().toISOString(),profiles,sharedMeals,sharedMealTombstones:retainedMealTombstones};
 }
 function persistSharedWorkspaceLocal(){if(sharedWorkspaceState)macroTrackIsolatedStorage.setItem(SHARED_WORKSPACE_KEY,JSON.stringify(sharedWorkspaceState));}
 function readSharedWorkspaceLocal(){try{const x=JSON.parse(macroTrackIsolatedStorage.getItem(SHARED_WORKSPACE_KEY)||"null");return x?.format==="MacroTrack-shared-workspace"&&Array.isArray(x.profiles)?x:null}catch{return null}}
-function syncSharedFoodCollectionsFromState(){
+function syncSharedMealsFromState(){
   if(!sharedWorkspaceState)return;
-  savedFoods=mergeSharedFoodRows(sharedWorkspaceState.sharedSavedFoods||[],[],"saved",sharedWorkspaceState.sharedFoodTombstones||[]);
-  recentFoods=mergeSharedFoodRows(sharedWorkspaceState.sharedRecentFoods||[],[],"recent",sharedWorkspaceState.sharedFoodTombstones||[]);
-  meals=mergeSharedMealRows(sharedWorkspaceState.sharedMeals||[],[],sharedWorkspaceState.sharedMealTombstones||[]);
-  try{macroTrackIsolatedStorage.setItem("macrotrack_saved_foods_v1",JSON.stringify(savedFoods));macroTrackIsolatedStorage.setItem("macrotrack_recent_foods_v1",JSON.stringify(recentFoods));macroTrackIsolatedStorage.setItem(MEALS_KEY,JSON.stringify(meals))}catch{}
+  meals=mergeSharedMealRows(sharedWorkspaceState.sharedMeals||[],[],sharedWorkspaceState.sharedMealTombstones||[]).map(normalizeMealRecipe);
+  try{macroTrackIsolatedStorage.setItem(MEALS_KEY,JSON.stringify(meals))}catch{}
 }
-function captureSharedFoodCollectionsToState(){
+function captureSharedMealsToState(){
   if(!sharedWorkspaceState)return;
-  const oldSaved=parseSharedFoodRows(sharedWorkspaceState.sharedSavedFoods||[]),newSaved=parseSharedFoodRows(savedFoods);
-  const oldRecent=parseSharedFoodRows(sharedWorkspaceState.sharedRecentFoods||[]),newRecent=parseSharedFoodRows(recentFoods);
-  const currentKeys=new Set(newSaved.map(foodIdentityKey)),currentRecentKeys=new Set(newRecent.map(foodIdentityKey));
-  const tombstones=[...(Array.isArray(sharedWorkspaceState.sharedFoodTombstones)?sharedWorkspaceState.sharedFoodTombstones:[]),...loadLocalRecentFoodTombstones()];
   const now=new Date().toISOString();
-  for(const old of oldSaved){const identity=foodIdentityKey(old);if(identity&&!currentKeys.has(identity))tombstones.push({collection:"saved",identity,deletedAt:now})}
-  for(const old of oldRecent){const identity=foodIdentityKey(old);if(identity&&!currentRecentKeys.has(identity))tombstones.push({collection:"recent",identity,deletedAt:now})}
-  const latestFoodTombstones=new Map();
-  for(const marker of tombstones){if(!marker?.collection||!marker?.identity)continue;const key=`${marker.collection}|${marker.identity}`,prior=latestFoodTombstones.get(key);if(!prior||(Date.parse(marker.deletedAt||0)||0)>(Date.parse(prior.deletedAt||0)||0))latestFoodTombstones.set(key,marker)}
-  sharedWorkspaceState.sharedFoodTombstones=[...latestFoodTombstones.values()].filter(t=>t.collection==="recent"||Date.now()-(Date.parse(t.deletedAt||0)||0)<120*86400000).slice(-2000);
-  sharedWorkspaceState.sharedSavedFoods=newSaved.map(row=>({...row,updatedAt:row.updatedAt||now}));
-  sharedWorkspaceState.sharedRecentFoods=mergeSharedFoodRows([],newRecent,"recent",sharedWorkspaceState.sharedFoodTombstones);
   const oldMeals=parseSharedFoodRows(sharedWorkspaceState.sharedMeals||[]),newMeals=parseSharedFoodRows(meals).map(row=>({...row,updatedAt:row.updatedAt||now}));
   const currentMealIds=new Set(newMeals.map(row=>String(row.id)));
   const mealTombstones=Array.isArray(sharedWorkspaceState.sharedMealTombstones)?sharedWorkspaceState.sharedMealTombstones:[];
@@ -10401,31 +10724,23 @@ function captureSharedFoodCollectionsToState(){
   for(const marker of mealTombstones){if(marker?.id==null)continue;const id=String(marker.id),prior=latestMealTombstones.get(id);if(!prior||(Date.parse(marker.deletedAt||0)>Date.parse(prior.deletedAt||0)))latestMealTombstones.set(id,marker);}
   sharedWorkspaceState.sharedMealTombstones=[...latestMealTombstones.values()].filter(x=>Date.now()-(Date.parse(x.deletedAt||0)||0)<120*86400000).slice(-2000);
   sharedWorkspaceState.sharedMeals=mergeSharedMealRows(sharedWorkspaceState.sharedMeals||[],newMeals,sharedWorkspaceState.sharedMealTombstones);
-  sharedWorkspaceState.foodCollectionsVersion=1;
   sharedWorkspaceState.updatedAt=now;
   persistSharedWorkspaceLocal();
 }
-function migrateSharedFoodCollections(){
+// Startup: give each profile its My foods if this space predates them, then make the
+// active profile's foods on this device and in the space agree.
+function migrateSharedWorkspaceFoods(){
   if(!sharedWorkspaceState)return;
-  if(sharedWorkspaceState.foodCollectionsVersion===1){syncSharedFoodCollectionsFromState();return;}
-  const saved=[...(sharedWorkspaceState.sharedSavedFoods||[])],recent=[...(sharedWorkspaceState.sharedRecentFoods||[])];
-  for(const profile of sharedWorkspaceState.profiles||[]){
-    const storage=profile.storage||{};
-    saved.push(...parseSharedFoodRows(storage["macrotrack_saved_foods_v1"]));
-    recent.push(...parseSharedFoodRows(storage["macrotrack_recent_foods_v1"]));
-    delete storage["macrotrack_saved_foods_v1"];delete storage["macrotrack_recent_foods_v1"];
-    profile.storage=storage;
+  const changed=foldLegacyWorkspaceFoods(sharedWorkspaceState);
+  const profile=activeSharedProfile();
+  if(profile){
+    profile.storage=profile.storage||{};
+    const merged=mergeMyFoodLists(parseSharedFoodRows(profile.storage[MY_FOODS_KEY]),myFoods,profile.tombstones||[]);
+    const text=JSON.stringify(merged);
+    if(changed||text!==profile.storage[MY_FOODS_KEY]){profile.storage[MY_FOODS_KEY]=text;profile.storageUpdatedAt={...(profile.storageUpdatedAt||{}),[MY_FOODS_KEY]:new Date().toISOString()};}
+    myFoods=merged;try{macroTrackIsolatedStorage.setItem(MY_FOODS_KEY,text)}catch{}
   }
-  // The currently loaded profile's local copies are a final recovery source.
-  saved.push(...parseSharedFoodRows(macroTrackIsolatedStorage.getItem("macrotrack_saved_foods_v1")));
-  recent.push(...parseSharedFoodRows(macroTrackIsolatedStorage.getItem("macrotrack_recent_foods_v1")));
-  sharedWorkspaceState.sharedSavedFoods=mergeSharedFoodRows(saved,[],"saved",sharedWorkspaceState.sharedFoodTombstones||[]);
-  sharedWorkspaceState.sharedRecentFoods=mergeSharedFoodRows(recent,[],"recent",sharedWorkspaceState.sharedFoodTombstones||[]);
-  sharedWorkspaceState.sharedFoodTombstones=Array.isArray(sharedWorkspaceState.sharedFoodTombstones)?sharedWorkspaceState.sharedFoodTombstones:[];
-  sharedWorkspaceState.foodCollectionsVersion=1;
-  syncSharedFoodCollectionsFromState();
-  // The generic shared bank is intentionally retired; only saved and recent foods are shared.
-  sharedWorkspaceState.sharedFoods=[];
+  syncSharedMealsFromState();
   persistSharedWorkspaceLocal();
 }
 function renderFoodLogTargetOptions(){
@@ -10470,6 +10785,7 @@ async function readSharedIndexedRecord(id){const db=await openCloudKeyDatabase()
 async function writeSharedIndexedRecord(record){return writeCloudKeyRecord(record)}
 async function deleteSharedIndexedRecord(id){const db=await openCloudKeyDatabase();try{await new Promise((resolve,reject)=>{const tx=db.transaction(CLOUD_KEY_STORE,"readwrite");tx.objectStore(CLOUD_KEY_STORE).delete(id);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error||new Error("Could not remove device access."))})}finally{db.close()}}
 async function sharedFetch(workerUrl,path,options={},token=""){
+  if(window.MACROTRACK_ISOLATED_COPY)throw new Error("Shared-workspace services are disabled in this isolated offline copy.");
   const headers=new Headers(options.headers||{});headers.set("Content-Type",headers.get("Content-Type")||"application/json");if(token)headers.set("Authorization","Bearer "+token);
   const response=await fetch(workerUrl+path,{...options,headers,cache:"no-store"});let data=null;const contentType=response.headers.get("content-type")||"";
   if(contentType.includes("json")){try{data=await response.json()}catch{}}
@@ -10477,7 +10793,6 @@ async function sharedFetch(workerUrl,path,options={},token=""){
   return data||{};
 }
 async function sharedRequest(path,options={}){
-  if(window.MACROTRACK_ISOLATED_COPY)throw new Error("Shared workspace is disabled in this isolated copy.");
   const url=sharedWorkerBaseUrl();if(!url||!sharedDeviceToken)throw new Error("This device is not connected to the shared space.");
   return sharedFetch(url,path,options,sharedDeviceToken);
 }
@@ -10533,7 +10848,7 @@ function renderSharedSettings(){
   const inviteButton=document.getElementById("sharedInviteCreateButton");if(inviteButton)inviteButton.classList.toggle("hidden",!isOwnerDevice);
   const addDeviceButton=document.getElementById("sharedAddDeviceButton");if(addDeviceButton)addDeviceButton.classList.toggle("hidden",!sharedDeviceProfileId);
   const title=document.getElementById("sharedWorkspaceTitle");if(title)title.textContent="Shared space connected";
-  const status=document.getElementById("sharedWorkspaceStatus");if(status)status.textContent=`${sharedWorkspaceState.profiles.length} profiles · separate diaries, goals and preferences · shared saved and recent foods · encrypted sync`;
+  const status=document.getElementById("sharedWorkspaceStatus");if(status)status.textContent=`${sharedWorkspaceState.profiles.length} profiles · separate diaries, goals and My foods · shared meals · encrypted sync`;
   renderSharedProfilePicker();
 }
 async function createSharedWorkspace(){
@@ -10541,13 +10856,13 @@ async function createSharedWorkspace(){
   const cfg=getCloudWorkerConfig();if(!cfg){showToast("Configure the Worker URL and private app access code, or connect an existing shared workspace first.");return;}
   const ownerName=(document.getElementById("sharedMyName")?.value||"My profile").trim().slice(0,40)||"My profile";
   const partnerName=(document.getElementById("sharedPartnerName")?.value||"Partner").trim().slice(0,40)||"Partner";
-  if(!confirm(`Create a shared space for ${ownerName} and ${partnerName}? Each profile will have its own diary, goals, weight, and cycle history. Saved foods and recent foods will be shared.`))return;
+  if(!confirm(`Create a shared space for ${ownerName} and ${partnerName}? Each profile will have its own diary, goals, weight, cycle history and My foods. Meals will be shared.`))return;
   const workspaceId=sharedId("space"),ownerProfileId=sharedId("profile"),partnerProfileId=sharedId("profile"),deviceId=sharedInstallDeviceId();
   const rawKey=crypto.getRandomValues(new Uint8Array(32)),keyHex=bytesToHex(rawKey),now=new Date().toISOString();
   const state={format:"MacroTrack-shared-workspace",version:1,workspaceId,createdAt:now,updatedAt:now,profiles:[
     {id:ownerProfileId,name:ownerName,theme:"blue",updatedAt:now,storage:getProfileStorageSnapshot(),tombstones:[]},
     createEmptySharedProfile(partnerProfileId,partnerName,"pink")
-  ],sharedFoods:[],sharedSavedFoods:sharedJsonCopy(savedFoods),sharedRecentFoods:sharedJsonCopy(recentFoods),sharedFoodTombstones:[],foodCollectionsVersion:1};
+  ],sharedMeals:sharedJsonCopy(meals),sharedMealTombstones:[],foodCollectionsVersion:2};
   try{
     const response=await sharedFetch(cfg.workerUrl,"/shared/create",{method:"POST",body:JSON.stringify({workspaceId,profileId:ownerProfileId,deviceId})},cfg.appToken);
     sharedWorkspaceState=state;sharedWorkspaceKeyRaw=keyHex;sharedDeviceToken=response.deviceToken;sharedDeviceProfileId=ownerProfileId;sharedWorkspaceUrl=cfg.workerUrl;setSharedRevision(0);
@@ -10596,7 +10911,7 @@ async function createAdditionalDeviceInvitation(){
 async function copySharedInvitation(){const value=document.getElementById("sharedInviteCodeOutput")?.value||"";if(!value)return;try{await navigator.clipboard.writeText(value);showToast("Pairing code copied. Send it privately to the other device.")}catch{const el=document.getElementById("sharedInviteCodeOutput");el?.select();showToast("Select and copy the pairing code.")}}
 function mergeJoiningProfileStorage(priorStorage={},preJoinStorage={},tombstones=[]){
  const migrated={...(priorStorage&&typeof priorStorage==="object"?priorStorage:{})};
- for(const key of [STORAGE_KEY,WEIGHT_KEY,CYCLE_KEY,LOGGING_QUALITY_KEY]){
+ for(const key of [STORAGE_KEY,MY_FOODS_KEY,WEIGHT_KEY,CYCLE_KEY,LOGGING_QUALITY_KEY]){
   let remote=[],local=[];try{remote=JSON.parse(priorStorage?.[key]||"[]")}catch{}try{local=JSON.parse(preJoinStorage?.[key]||"[]")}catch{}
   if(Array.isArray(remote)||Array.isArray(local))migrated[key]=JSON.stringify(mergeSharedArray(key,remote,local,tombstones));
  }
@@ -10607,7 +10922,7 @@ function migrateJoiningProfileEnergyModelInputs(targetStorage={},targetTimestamp
  try{
   const localInputs=JSON.parse(sourceStorage[ENERGY_MODEL_INPUTS_KEY]);
   if(!energyModelInputsStorageIsValid(localInputs))return false;
-  targetStorage[ENERGY_MODEL_INPUTS_KEY]=JSON.stringify(localInputs);
+  targetStorage[ENERGY_MODEL_INPUTS_KEY]=JSON.stringify(upgradeEnergyModelInputs(localInputs));
   targetTimestamps[ENERGY_MODEL_INPUTS_KEY]=updatedAt;
   return true;
  }catch{return false;}
@@ -10617,7 +10932,6 @@ async function joinSharedWorkspace(){
   // A standalone install may contain disconnected local data. Preserve it and
   // merge it into the invited profile after downloading the canonical cloud state.
   const preJoinStorage=getProfileStorageSnapshot();
-  const preJoinSavedFoods=sharedJsonCopy(savedFoods),preJoinRecentFoods=sharedJsonCopy(recentFoods);
   let pendingJoinAccess=null;
   const raw=(document.getElementById("sharedInviteCodeInput")?.value||"").trim();
   if(!raw.startsWith("MT-SHARE-1.")){showToast("Paste the full MacroTrack invitation code.");return;}
@@ -10631,7 +10945,7 @@ async function joinSharedWorkspace(){
     const remote=await sharedFetch(workerUrl,"/shared/state",{method:"GET"},joined.deviceToken);
     if(!remote.encryptedSnapshot)throw new Error("The shared space does not have an initial snapshot yet. Ask the person who created it to open MacroTrack and sync again.");
     sharedWorkspaceKeyRaw=keyHex;sharedDeviceToken=joined.deviceToken;sharedDeviceProfileId=joined.profileId;sharedWorkspaceUrl=workerUrl;setSharedRevision(Number(remote.revision)||0);
-    sharedWorkspaceState=await sharedDecryptState(remote.encryptedSnapshot);
+    sharedWorkspaceState=await sharedDecryptState(remote.encryptedSnapshot);foldLegacyWorkspaceFoods(sharedWorkspaceState);
     await writeSharedIndexedRecord({id:"shared-workspace-key",keyHex,workspaceId:joined.workspaceId});
     await writeSharedIndexedRecord({id:"shared-device-token",token:sharedDeviceToken,workspaceId:joined.workspaceId,deviceId,profileId:joined.profileId});
     macroTrackIsolatedStorage.setItem(SHARED_WORKER_URL_KEY,workerUrl);macroTrackIsolatedStorage.setItem(SHARED_DEVICE_PROFILE_HINT_KEY,joined.profileId);
@@ -10651,11 +10965,8 @@ async function joinSharedWorkspace(){
       }
       joiningProfile.storage=migrated;joiningProfile.updatedAt=joinedProfileNow;
       // The joining partner's diary, goals, weight and cycle history stay in
-      // their profile. Saved and recent foods are merged into workspace-wide lists.
-      sharedWorkspaceState.sharedSavedFoods=mergeSharedFoodRows(sharedWorkspaceState.sharedSavedFoods||[],preJoinSavedFoods,"saved",sharedWorkspaceState.sharedFoodTombstones||[]);
-      sharedWorkspaceState.sharedRecentFoods=mergeSharedFoodRows(sharedWorkspaceState.sharedRecentFoods||[],preJoinRecentFoods,"recent",sharedWorkspaceState.sharedFoodTombstones||[]);
-      sharedWorkspaceState.foodCollectionsVersion=1;
-      syncSharedFoodCollectionsFromState();
+      // their profile, and so do this device's My foods.
+      syncSharedMealsFromState();
 
     }
     macroTrackIsolatedStorage.setItem("macrotrack_gemini_worker_url_v1",workerUrl);
@@ -10754,9 +11065,9 @@ function captureActiveProfileAndStamp(){
 }
 const macroTrackOriginalPersist=persist;
 persist=function(){
-  if(sharedWorkspaceState&&!sharedProfileLoading){captureActiveProfileAndStamp();captureSharedFoodCollectionsToState();}
+  if(sharedWorkspaceState&&!sharedProfileLoading){captureActiveProfileAndStamp();captureSharedMealsToState();}
   macroTrackOriginalPersist();
-  if(sharedWorkspaceState&&!sharedProfileLoading){captureActiveProfileToWorkspace();captureSharedFoodCollectionsToState();scheduleSharedSync();}
+  if(sharedWorkspaceState&&!sharedProfileLoading){captureActiveProfileToWorkspace();captureSharedMealsToState();scheduleSharedSync();}
 };
 function scheduleSharedSync(delay=3500){
   if(!sharedWorkspaceState||!sharedDeviceToken||!sharedWorkspaceKeyRaw)return;
@@ -10793,13 +11104,13 @@ async function pushSharedSnapshot(expectedRevision){
 function applyMergedSharedState(merged,remoteRevision){
   const before=JSON.stringify(sharedWorkspaceState?.profiles?.find(p=>p.id===activeSharedProfile()?.id)?.storage||{});
   const beforeProfileDiaries=JSON.stringify((sharedWorkspaceState?.profiles||[]).map(profile=>[profile.id,profile.storage?.[STORAGE_KEY]||"[]"]));
-  const beforeFoods=JSON.stringify({saved:savedFoods,recent:recentFoods,meals});
+  const beforeMeals=JSON.stringify(meals);
   sharedWorkspaceState=merged;setSharedRevision(remoteRevision);persistSharedWorkspaceLocal();
-  syncSharedFoodCollectionsFromState();
+  syncSharedMealsFromState();
   const current=activeSharedProfile(),after=JSON.stringify(current?.storage||{});
   const afterProfileDiaries=JSON.stringify((sharedWorkspaceState?.profiles||[]).map(profile=>[profile.id,profile.storage?.[STORAGE_KEY]||"[]"]));
- if(before!==after&&current){setProfileStorageSnapshot(current.storage||{});syncSharedFoodCollectionsFromState();render();renderLabelReaderToggle();}
- else if(beforeFoods!==JSON.stringify({saved:savedFoods,recent:recentFoods,meals})||beforeProfileDiaries!==afterProfileDiaries){render();}
+ if(before!==after&&current){setProfileStorageSnapshot(current.storage||{});syncSharedMealsFromState();render();renderLabelReaderToggle();}
+ else if(beforeMeals!==JSON.stringify(meals)||beforeProfileDiaries!==afterProfileDiaries){render();}
  renderSharedProfilePicker();renderCloudBackupStatus();
 }
 async function syncSharedWorkspaceNow(manual=false){
@@ -10837,8 +11148,15 @@ async function syncSharedWorkspaceNow(manual=false){
   return syncSucceeded;
 }
 async function initSharedWorkspace(){
+  if(window.MACROTRACK_ISOLATED_COPY){
+    sharedWorkspaceState=null;sharedDeviceToken="";sharedDeviceProfileId="";sharedWorkspaceKeyRaw="";sharedWorkspaceUrl="";sharedSyncNeedsPriority=false;
+    document.body.dataset.profileTheme="blue";
+    renderSharedProfilePicker();renderSharedSettings();renderCloudBackupStatus();renderCloudBackupControls();renderPasskeyRecoveryStatus();renderLabelReaderToggle();
+    setSharedWorkspaceMessage("Shared profiles, cloud backup and passkey recovery are disabled in this isolated offline copy.");
+    return true;
+  }
   sharedWorkspaceState=readSharedWorkspaceLocal();
-  if(sharedWorkspaceState)migrateSharedFoodCollections();
+  if(sharedWorkspaceState)migrateSharedWorkspaceFoods();
   const activeId=macroTrackIsolatedStorage.getItem(SHARED_ACTIVE_PROFILE_KEY);
   if(sharedWorkspaceState){
     const hintedId=macroTrackIsolatedStorage.getItem(SHARED_DEVICE_PROFILE_HINT_KEY);
@@ -10896,89 +11214,6 @@ const macroTrackOriginalOpenSettings=openSettings;
 openSettings=function(){macroTrackOriginalOpenSettings();renderSharedSettings();settingsInitialSnapshot=getSettingsFormSnapshot();renderPasskeyRecoveryStatus();};
 const macroTrackOriginalOpenFoodModal=openFoodModal;
 openFoodModal=function(manual,data=null){macroTrackOriginalOpenFoodModal(manual,data);renderFoodLogTargetOptions();};
-const macroTrackOriginalLocalFoodCandidates=localFoodCandidates;
-localFoodCandidates=function(query,brandQuery=""){
-  return macroTrackOriginalLocalFoodCandidates(query,brandQuery);
-};
-const macroTrackOriginalRecentFoodCandidates=recentFoodCandidates;
-recentFoodCandidates=function(limit=Infinity){
-  // The underlying helper reads diary history from both profile snapshots and
-  // excludes recipe-only ingredient records from the blank-search preview.
-  return macroTrackOriginalRecentFoodCandidates(limit);
-};
-const macroTrackOriginalRenderFoodSearch=renderFoodSearch;
-renderFoodSearch=function(){macroTrackOriginalRenderFoodSearch();};
-const macroTrackOriginalRenderFoodBrowse=renderFoodBrowse;
-renderFoodBrowse=function(){
- const input=document.getElementById("foodLibrarySearch"),root=document.getElementById("foodLibraryList");if(!input||!root)return;
- const raw=input.value.trim(),parsed=parseCombinedFoodQuery(raw),query=parsed.foodQuery||raw,brand=parsed.brandQuery||"";
- if(displayedOnlineContext==="library"&&displayedOnlineQuery&&foodSearchNorm(displayedOnlineQuery)!==foodSearchNorm(raw)){onlineFoodSearchMatches=[];onlineFoodSearchMeta={market:"",marketCode:"",citations:[],};displayedOnlineQuery="";displayedOnlineBrand="";const onlineRoot=document.getElementById("foodLibraryOnlineResults");if(onlineRoot)onlineRoot.innerHTML="";}
- const row=(item,index)=>{
-  const f=item.food;
-  if(item.kind==="saved")return savedFoodCollectionRow(f,index,"library");
-  const brandText=f.brand?`<span class="food-brand-inline">· ${escapeHTML(f.brand)}</span>`:"";
-  const details=`${fmtWhole(f.calories)} kcal · ${macroInlineMarkup(f)}`;
-  const actions=`<button type="button" class="primary px-3 py-2 text-xs" data-library-action="add-recent" data-food-index="${index}">Log</button><button type="button" class="secondary px-3 py-2 text-xs" data-library-action="edit-recent" data-food-index="${index}">Edit</button>`;
-  const content=`<div class="food-row ql-food-card"><div class="ql-food-main"><div class="food-title-line"><span class="ql-food-name">${escapeHTML(f.name||"Unnamed food")}</span>${brandText}</div><div class="ql-food-meta"><strong>${fmtWhole(f.calories)}</strong> kcal${f.serving?` · ${escapeHTML(f.serving)}`:""} · ${macroInlineMarkup(f,{unit:""})}</div>${foodMacroBarMarkup(f)}</div><div class="ql-food-actions"><button type="button" class="ql-log-button" data-library-action="add-recent" data-food-index="${index}" aria-label="Log ${escapeHTML(f.name||"food")}">Log</button><button type="button" class="ql-edit-button" data-library-action="edit-recent" data-food-index="${index}" aria-label="Edit ${escapeHTML(f.name||"food")}">Edit</button></div></div>`,legacyContent=`<div class="food-search-local-row"><div class="food-search-row-main"><div class="food-title-line"><span class="font-semibold text-sm">${escapeHTML(f.name||"Unnamed food")}</span>${brandText}</div><div class="food-search-row-details">${details}</div></div><div class="food-search-row-actions">${actions}</div></div>`;
-  void legacyContent;return foodSwipeRow(f,"recent",content,false);
- };
- if(foodBrowseMode==="saved"){
-  const matches=savedFoodCollectionCandidates().filter(f=>foodMatchesRecordQuery(f,query)&&(!brand||brandMatchInfo(f,brand).match)).map(food=>({food,kind:"saved"}));
-  foodBrowseMatches=matches;
-  document.getElementById("foodLibrarySummary").textContent=`${matches.length} foods`;
-  const onlineRoot=document.getElementById("foodLibraryOnlineResults"),onlineButton=document.getElementById("foodLibraryOnlineSearchButton");
-  if(onlineRoot){onlineRoot.innerHTML="";onlineRoot.classList.add("hidden");}
-  if(onlineButton)onlineButton.classList.add("hidden");
-  const tabsHost=document.getElementById("foodLibraryTabs");if(tabsHost)tabsHost.innerHTML="";
-  root.innerHTML=matches.length?`<div class="food-library-group"><h3>My saved foods <span class="text-xs muted font-normal">(${matches.length})</span></h3>${matches.map((item,i)=>row(item,i)).join("")}</div>`:'<div class="text-sm muted py-3">No saved foods or recipe ingredients match this search.</div>';
-  return;
- }
- const onlineRoot=document.getElementById("foodLibraryOnlineResults"),onlineButton=document.getElementById("foodLibraryOnlineSearchButton");
- if(onlineRoot)onlineRoot.classList.remove("hidden");if(onlineButton)onlineButton.classList.remove("hidden");
- const local=macroTrackOriginalLocalFoodCandidates(query,brand),saved=local.filter(f=>f._localKind==="saved").map(food=>({food,kind:"saved"})),recent=local.filter(f=>f._localKind==="recent").map(food=>({food,kind:"recent"}));
- // Recipe-only snapshots share the saved-food collection and its swipe behavior.
- foodBrowseMatches=[...recent,...saved];
- document.getElementById("foodLibrarySummary").textContent=`${recent.length} recent · ${saved.length} saved`;
- const group=(label,items)=>items.length?`<section class="food-library-group"><h3>${label} <span class="text-xs muted font-normal">(${items.length})</span></h3>${items.map(item=>row(item,foodBrowseMatches.indexOf(item))).join("")}</section>`:"";
- // Recent and saved foods each get the full list area behind a switch, so saved foods are one tap away.
- if(foodBrowseGroup==="recent"&&!recent.length&&saved.length)foodBrowseGroup="saved";else if(foodBrowseGroup==="saved"&&!saved.length&&recent.length)foodBrowseGroup="recent";
- const tab=(key,label,n)=>`<button type="button" role="tab" class="food-library-tab" aria-selected="${foodBrowseGroup===key}" onclick="setFoodBrowseGroup('${key}')">${label} <span class="food-library-tab-count">${n}</span></button>`;
- const tabs=foodBrowseMatches.length?`<div class="food-library-tabs" role="tablist" aria-label="Food lists">${tab("recent","Recent",recent.length)}${tab("saved","Saved",saved.length)}</div>`:"";
- const list=items=>`<section class="food-library-group food-library-group-tabbed">${items.map(item=>row(item,foodBrowseMatches.indexOf(item))).join("")||'<div class="text-sm muted py-3">Nothing here for this search.</div>'}</section>`;
- document.getElementById("foodLibrarySummary").textContent="";
- const tabsHost=document.getElementById("foodLibraryTabs");if(tabsHost)tabsHost.innerHTML=tabs;
- root.innerHTML=(tabs?list(foodBrowseGroup==="saved"?saved:recent):"")+(foodBrowseMatches.length?"":'<div class="text-sm muted py-3">No saved or recent foods match this search.</div>');
-};
-let foodBrowseGroup="recent";
-function setFoodBrowseGroup(group){foodBrowseGroup=group==="saved"?"saved":"recent";renderFoodBrowse();document.getElementById("foodLibraryScroll")?.scrollTo({top:0})}
-const macroTrackOriginalAddToRecents=addToRecents;
-addToRecents=function(base){
-  if(!String(base?.name||"").trim())return;
-  macroTrackOriginalAddToRecents(base);
-  if(sharedWorkspaceState){
-    sharedWorkspaceState.sharedRecentFoods=mergeSharedFoodRows(sharedWorkspaceState.sharedRecentFoods||[],recentFoods,"recent",sharedWorkspaceState.sharedFoodTombstones||[]);
-    sharedWorkspaceState.foodCollectionsVersion=1;
-  }
-};
-const macroTrackOriginalSaveFoodTemplate=saveFoodTemplate;
-saveFoodTemplate=function(){
-  const base=currentBaseFood();
-  const identity=base?.name?foodIdentityKey(base):"";
-  const before=savedFoods.find(f=>identity&&foodIdentityKey(f)===identity);
-  const beforeJson=before?JSON.stringify(before):"";
-  macroTrackOriginalSaveFoodTemplate();
-  const after=savedFoods.find(f=>identity&&foodIdentityKey(f)===identity);
-  if(sharedWorkspaceState&&after&&JSON.stringify(after)!==beforeJson){
-    after.updatedAt=new Date().toISOString();
-    captureSharedFoodCollectionsToState();
-  }
-};
-const macroTrackOriginalDeleteSavedFood=deleteSavedFood;
-deleteSavedFood=function(id){
-  const old=savedFoods.find(f=>String(f.id)===String(id));
-  macroTrackOriginalDeleteSavedFood(id);
-  if(sharedWorkspaceState&&old)scheduleSharedSync();
-};
 let pendingRecentFoodDuplicate=null;
 function duplicateMatchText(value){
   return foodSearchNorm(String(value||"").replace(/[’‘`´]/g,"'")).toLowerCase().replace(/'/g,"").replace(/[^a-z0-9]+/g," ").replace(/\s+/g," ").trim();
@@ -11001,7 +11236,7 @@ function findPossibleRecentFoodDuplicate(base){
   if(!name)return null;
   const exactKey=foodIdentityKey(base);
   let best=null;
-  for(const candidate of recentFoods){
+  for(const candidate of myFoods){
     if(!String(candidate?.name||"").trim())continue;
     if(foodIdentityKey(candidate)===exactKey)continue; // Exact name + brand is handled automatically.
     const oldBrand=String(candidate.brand||"").trim();
@@ -11016,17 +11251,6 @@ function findPossibleRecentFoodDuplicate(base){
     if(!best||score>best.score)best={food:candidate,score,nameScore,brandScore};
   }
   return best?.food||null;
-}
-function upsertRecentFoodRecord(base,existingId=null){
-  if(window.MACROTRACK_ISOLATED_COPY)return null;
-  if(!String(base?.name||"").trim())return null;
-  const key=foodIdentityKey(base),now=new Date().toISOString();
-  const existing=existingId!=null?recentFoods.find(f=>String(f.id)===String(existingId)):recentFoods.find(f=>foodIdentityKey(f)===key);
-  const id=existing?.id||("recent-"+(crypto.randomUUID?crypto.randomUUID():Date.now()));
-  recentFoods=recentFoods.filter(f=>String(f.id)!==String(id)&&foodIdentityKey(f)!==key);
-  const record={...base,id,lastUsed:now,updatedAt:now};
-  recentFoods.unshift(record);recentFoods=recentFoods.slice(0,RECENT_FOODS_LIMIT);
-  return record;
 }
 function showRecentFoodDuplicatePrompt(base,candidate){
   pendingRecentFoodDuplicate={base,candidate};
@@ -11044,35 +11268,35 @@ function confirmRecentFoodOverwrite(){
   // Keep the established identity so other shared devices replace the same row
   // rather than interpreting a punctuation correction as a second food.
   const canonicalBase={...pending.base,name:existing.name,brand:existing.brand||""};
-  const existingId=existing.id;closeRecentFoodDuplicatePrompt();commitFoodLog(canonicalBase,existingId,"overwritten");
+  const existingId=existing.id;closeRecentFoodDuplicatePrompt();commitFoodLog(canonicalBase,existingId);
 }
 function saveAsSeparateRecentFood(){
   const pending=pendingRecentFoodDuplicate;if(!pending)return;
-  const base=pending.base;closeRecentFoodDuplicatePrompt();commitFoodLog(base,null,"separate");
+  const base=pending.base;closeRecentFoodDuplicatePrompt();commitFoodLog(base);
 }
-function commitFoodLog(base,existingRecentId=null,recentAction="new"){
+// Logging: a new diary entry, and the food saved to My foods with this use and amount.
+// Editing a diary entry changes only that entry.
+function commitFoodLog(base,existingId=null){
   const multiplier=getMultiplier();
   if(multiplier<=0||!Number.isFinite(multiplier)){showToast("Enter a valid portion size.");return;}
   const now=new Date().toISOString();
-  const entry={id:editingId||(crypto.randomUUID?crypto.randomUUID():String(Date.now())),date:selectedDate,name:base.name,brand:base.brand||"",serving:base.serving,portionLabel:getPortionLabel(),portionUnit:document.getElementById("portionUnit")?.value||"serving",portionAmount:number("portionAmount"),servingGrams:base.servingGrams,piecesPerServing:base.piecesPerServing,piecesPerServingText:base.piecesPerServingText,piecesPerServingEstimated:Boolean(base.piecesPerServingEstimated),sourceServingOptions:base.sourceServingOptions||[],packageWeightG:base.packageWeightG||0,packagePieceCount:base.packagePieceCount||0,source:base.source,multiplier,calories:base.calories*multiplier,protein:base.protein*multiplier,carbs:base.carbs*multiplier,fat:base.fat*multiplier,salt:base.salt*multiplier,sodium:base.sodium*multiplier,fiber:base.fiber*multiplier,sugar:base.sugar*multiplier,satFat:base.satFat*multiplier,cholesterol:base.cholesterol*multiplier,addedSugar:base.addedSugar*multiplier,potassium:base.potassium*multiplier,polyFat:base.polyFat*multiplier,monoFat:base.monoFat*multiplier,transFat:base.transFat*multiplier,vitaminA:base.vitaminA*multiplier,vitaminC:base.vitaminC*multiplier,calcium:base.calcium*multiplier,iron:base.iron*multiplier,vitaminD:base.vitaminD*multiplier,sugarAlcohols:base.sugarAlcohols*multiplier,calciumMg:base.calciumMg*multiplier,timestamp:now,updatedAt:now,...foodEntryQualityFields(base,document.getElementById("foodEstimated")?.checked===true)};
-  if(editingId)foods=foods.map(f=>f.id===editingId?entry:f);else foods.push(entry);
-  if(String(base.name||"").trim())upsertRecentFoodRecord(base,existingRecentId);
+  const entry={id:editingId||(crypto.randomUUID?crypto.randomUUID():String(Date.now())),date:selectedDate,name:base.name,brand:base.brand||"",serving:base.serving,portionLabel:getPortionLabel(),portionUnit:document.getElementById("portionUnit")?.value||"serving",portionAmount:number("portionAmount"),servingGrams:base.servingGrams,piecesPerServing:base.piecesPerServing,piecesPerServingText:base.piecesPerServingText,piecesPerServingEstimated:Boolean(base.piecesPerServingEstimated),sourceServingOptions:base.sourceServingOptions||[],packageWeightG:base.packageWeightG||0,packagePieceCount:base.packagePieceCount||0,source:base.source,multiplier,calories:base.calories*multiplier,protein:base.protein*multiplier,carbs:base.carbs*multiplier,fat:base.fat*multiplier,salt:base.salt*multiplier,sodium:base.sodium*multiplier,fiber:base.fiber*multiplier,sugar:base.sugar*multiplier,satFat:base.satFat*multiplier,cholesterol:base.cholesterol*multiplier,addedSugar:base.addedSugar*multiplier,potassium:base.potassium*multiplier,polyFat:base.polyFat*multiplier,monoFat:base.monoFat*multiplier,transFat:base.transFat*multiplier,vitaminA:base.vitaminA*multiplier,vitaminC:base.vitaminC*multiplier,calcium:base.calcium*multiplier,iron:base.iron*multiplier,timestamp:now,updatedAt:now,...foodEntryQualityFields(base,document.getElementById("foodEstimated")?.checked===true)};
+  const editingEntry=Boolean(editingId);
+  if(editingEntry)foods=foods.map(f=>f.id===editingId?entry:f);else foods.push(entry);
   // 2.18.15: no success toast; the new diary row confirms the log without covering the log buttons.
   if(foodModalReturnsToQuickLog){foodModalReturnsToQuickLog=null;clearFoodSearch("main",{focus:false})}
-  const newLog=!editingId;
   persist();autoUpdateLoggingCompleteness(entry.date);recordDiagnostic("food_logged");closeFoodModal();render();
-  if(newLog)promptYesterdayCompleteAfterFirstLog(entry.date);
+  if(!editingEntry)promptYesterdayCompleteAfterFirstLog(entry.date);
 }
-saveFood=function(){
+function saveFood(){
+  if(mealIngredientCaptureMode){saveMealIngredient();return;}
   const base=currentBaseFood();
   const multiplier=getMultiplier();if(multiplier<=0||!Number.isFinite(multiplier)){showToast("Enter a valid portion size.");return;}
-  if(!String(base.name||"").trim()){commitFoodLog(base);return;}
-  const exact=recentFoods.find(f=>foodIdentityKey(f)===foodIdentityKey(base));
-  if(exact){commitFoodLog(base,exact.id,"exact");return;}
+  if(!String(base.name||"").trim()||editingId||foodEditorRecord(base)){commitFoodLog(base);return;}
   const possible=findPossibleRecentFoodDuplicate(base);
   if(possible){showRecentFoodDuplicatePrompt(base,possible);return;}
   commitFoodLog(base);
-};
+}
 
 // Shared-device Gemini access: each joined device uses its own revocable token.
 // The APP_TOKEN remains private to the workspace creator and is never copied to the partner device.
@@ -11084,15 +11308,21 @@ loadGeminiSettings=function(){
 };
 
 function renderSharedProfileStartup(){
+  if(window.MACROTRACK_ISOLATED_COPY){
+    sharedWorkspaceState=null;sharedDeviceToken="";sharedDeviceProfileId="";sharedWorkspaceKeyRaw="";sharedWorkspaceUrl="";sharedSyncNeedsPriority=false;
+    document.body.dataset.profileTheme="blue";
+    renderSharedProfilePicker();renderSharedSettings();return;
+  }
   sharedWorkspaceState=readSharedWorkspaceLocal();
-  if(sharedWorkspaceState){sharedSyncNeedsPriority=true;migrateSharedFoodCollections();}
+  if(sharedWorkspaceState){sharedSyncNeedsPriority=true;migrateSharedWorkspaceFoods();}
   renderSharedProfilePicker();renderSharedSettings();
 }
 // Apply the saved appearance before first paint, then follow system changes when selected.
 applyAppearanceMode(getSavedAppearanceMode());
 initAppearanceModeListener();
 // Run local initialization synchronously; network synchronization is started after the page renders.
-if(window.MACROTRACK_ISOLATED_COPY){sharedWorkspaceState=null;sharedDeviceToken="";sharedWorkspaceKeyRaw="";sharedWorkspaceUrl="";document.body.dataset.profileTheme="blue";renderSharedProfilePicker();renderSharedSettings();setSharedWorkspaceMessage("Shared workspace is disabled in this isolated copy.");}else{renderSharedProfileStartup();initSharedWorkspace().catch(error=>{recordDiagnostic("shared_workspace_init_failed",{message:error?.message||String(error)});setSharedWorkspaceMessage(error.message||"Shared workspace initialization failed.",true)});}
+renderSharedProfileStartup();
+initSharedWorkspace().catch(error=>{recordDiagnostic("shared_workspace_init_failed",{message:error?.message||String(error)});setSharedWorkspaceMessage(error.message||"Shared workspace initialization failed.",true)});
 
 
 // Verified manual app updates. A release is checked, downloaded and cryptographically
@@ -11346,7 +11576,7 @@ async function checkMacroTrackBuildVersion(){
 }
 
 if("serviceWorker" in navigator&&location.protocol==="https:"){
-  const macroTrackOnLoad=async()=>{
+  const registerMacroTrackOfflineShell=async()=>{
     try{
       macroTrackServiceWorkerRegistration=await navigator.serviceWorker.register("./sw.js",{updateViaCache:"none"});
       recordDiagnostic("offline_worker_registered");
@@ -11362,7 +11592,8 @@ if("serviceWorker" in navigator&&location.protocol==="https:"){
       await inspectMacroTrackWaitingWorker();
     }catch(error){recordDiagnostic("offline_worker_registration_failed",{message:error?.message||String(error)});}
   };
-  if(document.readyState==="complete")macroTrackOnLoad();else window.addEventListener("load",macroTrackOnLoad,{once:true});
+  if(document.readyState==="complete")registerMacroTrackOfflineShell();
+  else window.addEventListener("load",registerMacroTrackOfflineShell,{once:true});
   const refreshInstalledApp=()=>{
     if(document.hidden||navigator.onLine===false)return;
     if(macroTrackServiceWorkerRegistration)macroTrackServiceWorkerRegistration.update().catch(()=>{});
@@ -11640,7 +11871,6 @@ window.addEventListener("touchcancel",()=>{resetMacroTrackPullRefreshGesture();h
 
 
 // ---------------- MEALS ----------------
-const MEAL_NUTRIENTS=["calories","protein","carbs","fat","salt","sodium","fiber","sugar","satFat","cholesterol","addedSugar","potassium","polyFat","monoFat","transFat","vitaminA","vitaminC","calcium","iron"];
 function mealId(){return "meal_"+(crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+Math.random().toString(36).slice(2));}
 function mealTotals(meal){
  const totals=Object.fromEntries(MEAL_NUTRIENTS.map(key=>[key,0]));
@@ -11673,7 +11903,7 @@ function mealConvertLogAmount(meal,amount,from,to){
  if(from===to||!amount)return amount;const grams=mealServingWeightGrams(meal);if(!(grams>0))return 1;
  return to==="gram"?Math.max(1,Math.round(amount*grams)):Math.max(.1,Math.round(amount/grams*10)/10);
 }
-function mealLogStepValue(current,delta,unit){return unit==="gram"?Math.min(10000,Math.max(10,Math.round((current+delta*10)/10)*10)):Math.min(1000,Math.max(.5,Math.round((current+delta*.5)*2)/2));}
+function mealLogStepValue(current,delta,unit){return unit==="gram"?Math.min(10000,Math.max(10,Math.round((current+delta*10)/10)*10)):Math.min(1000,Math.max(1,delta>0?Math.floor(current+1e-9)+1:Math.ceil(current-1e-9)-1));}
 function mealLogDescription(meal,amount,unit){
  const servings=mealLogServings(meal,amount,unit),perGrams=mealServingWeightGrams(meal),stated=Number(meal?.servingSizeGrams)>0,calories=mealPerServingTotals(meal).calories*servings;
  const servingText=`${fmtMealAmount(servings)} ${Math.abs(servings-1)<.005?"serving":"servings"}`;
@@ -11722,7 +11952,7 @@ function renderMealsScreen(){
  root.innerHTML=list.length?list.map(meal=>{const per=mealPerServingTotals(meal),n=(meal.ingredients||[]).length,id=escapeHTML(meal.id),name=escapeHTML(meal.name);return `<section class="ql-meal-card meal-library-card"><div class="meal-library-row"><button type="button" class="ql-meal-main" onclick="openMealEditor('${id}')" aria-label="Open ${name}"><span class="ql-meal-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 11h16a8 8 0 0 1-16 0Z"/><path d="M7 7c1.2-1.6 2.8-2.4 5-2.4S15.8 5.4 17 7M8 19h8"/></svg></span><span class="ql-meal-text"><span class="ql-meal-name">${name}</span><span class="ql-meal-meta"><strong>${fmtWhole(per.calories)}</strong> kcal per serving · ${n} ${n===1?"ingredient":"ingredients"}</span><span class="ql-meal-meta">${macroInlineMarkup(per,{unit:"",format:fmt})}</span>${foodMacroBarMarkup(per)}${meal.description?`<span class="ql-meal-desc">${escapeHTML(meal.description)}</span>`:""}</span></button><div class="ql-food-actions"><button type="button" class="ql-log-button" onclick="openMealLogSheet('${id}')" aria-label="Add ${name} to diary">Log</button><button type="button" class="ql-edit-button" onclick="openMealEditor('${id}')" aria-label="Edit ${name}">Edit</button></div></div><div class="meal-library-more"><button type="button" onclick="duplicateSavedMeal('${id}')" aria-label="Duplicate ${name}">Duplicate</button><button type="button" class="is-danger" onclick="deleteSavedMeal('${id}')" aria-label="Delete ${name}">Delete</button></div></section>`}).join(""):'<div class="panel p-5 text-center muted text-sm">No meals match your search. Create a meal to get started.</div>';
 }
 function openMealEditor(id=null){
- mealAmountEaten=1;mealLogUnit="serving";
+ mealAmountEaten=1;mealLogUnit="serving";mealEditorEntryId=null;
  mealEditorReturnTo=document.getElementById("mealsScreen").classList.contains("hidden")?"home":"meals";
  const existing=id?meals.find(x=>String(x.id)===String(id)):null;
  mealDraft=existing?JSON.parse(JSON.stringify(existing)):{id:mealId(),name:"",description:"",servings:1,ingredients:[],createdAt:new Date().toISOString(),updatedAt:new Date().toISOString()};
@@ -11734,19 +11964,104 @@ function openMealEditor(id=null){
  document.getElementById("mealDescriptionInput").value=mealDraft.description||"";
  document.getElementById("mealServingsInput").value=String(mealRecipeServings(mealDraft));
  document.getElementById("mealServingSizeInput").value=mealDraft.servingSizeGrams>0?String(mealDraft.servingSizeGrams):"";
- renderMealEditor();renderMealLabelReaderToggle();document.getElementById("mealEditorScreen").classList.remove("hidden");
+ configureMealEditorMode();renderMealEditor();renderMealLabelReaderToggle();document.getElementById("mealEditorScreen").classList.remove("hidden");
+}
+// A logged meal opens in the same editor, on its own copy of the recipe. The portion eaten
+// is part of the entry, so it counts as an unsaved change too.
+function mealEditorState(){return JSON.stringify(mealEditorEntryId!=null?{draft:mealDraft,amount:mealAmountEaten,unit:mealLogUnit}:mealDraft)}
+function mealEditorDirty(){return Boolean(mealDraft)&&mealEditorState()!==mealDraftOriginal}
+function mealEditorEntry(){return mealEditorEntryId!=null?foods.find(f=>String(f.id)===String(mealEditorEntryId))||null:null}
+function configureMealEditorMode(){
+ const entryMode=mealEditorEntryId!=null,saved=entryMode&&mealDraft?meals.some(x=>String(x.id)===String(mealDraft.id)):false;
+ document.getElementById("mealEditorScreen")?.classList.toggle("meal-entry-mode",entryMode);
+ const header=document.getElementById("mealHeaderSaveButton");if(header)header.setAttribute("aria-label",entryMode?"Save for this entry":"Save meal");
+ const secondary=document.getElementById("mealSaveOnlyButton");if(secondary)secondary.textContent=entryMode?(saved?"Save to recipe":"Save as new recipe"):"Save to My meals";
+ const label=document.getElementById("mealAmountEatenLabel");if(label)label.textContent=entryMode?"Eaten":"Log";
+}
+function openLoggedMealEditor(id){
+ const entry=foods.find(f=>String(f.id)===String(id));if(!isLoggedMeal(entry))return false;
+ const copy=loggedMealHasRecipe(entry)?entry:migrateLoggedMeals([entry],meals)[0];
+ const saved=entry.mealId!=null?meals.find(x=>String(x.id)===String(entry.mealId)):null;
+ selectedDate=entry.date||selectedDate;renderDate();
+ mealEditorEntryId=entry.id;mealEditorReturnTo="home";
+ mealLogUnit=entry.portionUnit==="gram"&&mealLogAmountValue(entry.portionAmount,"gram")?"gram":"serving";
+ mealAmountEaten=mealLogUnit==="gram"?mealLogAmountValue(entry.portionAmount,"gram"):(mealLogAmountValue(entry.portionAmount,"serving")||mealLogAmountValue(entry.multiplier,"serving")||1);
+ const recipe=mealRecipeSnapshot({...copy.recipe,id:entry.mealId??entry.id});
+ mealDraft={id:entry.mealId!=null?String(entry.mealId):mealId(),name:String(entry.name||recipe.name||""),description:String(saved?.description||""),servings:recipe.servings,ingredients:recipe.ingredients,...(recipe.servingSizeGrams?{servingSizeGrams:recipe.servingSizeGrams}:{})};
+ document.getElementById("mealsScreen").classList.add("hidden");
+ document.getElementById("mealEditorTitle").textContent="Logged meal";
+ const backButton=document.querySelector("#mealEditorScreen .detail-header button");if(backButton)backButton.setAttribute("aria-label","Back to dashboard");
+ document.getElementById("mealNameInput").value=mealDraft.name;
+ document.getElementById("mealDescriptionInput").value=mealDraft.description;
+ document.getElementById("mealServingsInput").value=String(mealRecipeServings(mealDraft));
+ document.getElementById("mealServingSizeInput").value=mealDraft.servingSizeGrams>0?String(mealDraft.servingSizeGrams):"";
+ const amountInput=document.getElementById("mealAmountEatenInput");if(amountInput)amountInput.value=String(mealAmountEaten);
+ configureMealEditorMode();renderMealEditor();renderMealLabelReaderToggle();
+ mealDraftOriginal=mealEditorState();
+ document.getElementById("mealEditorScreen").classList.remove("hidden");
+ return true;
+}
+function leaveMealEditor(){
+ document.getElementById("mealEditorScreen").classList.add("hidden");mealDraft=null;mealDraftOriginal="";
+ if(mealEditorEntryId!=null){mealEditorEntryId=null;configureMealEditorMode();}
 }
 function closeMealEditor(){
- if(mealDraft&&JSON.stringify(mealDraft)!==mealDraftOriginal&&!confirm("Discard unsaved changes to this meal?"))return;
- document.getElementById("mealEditorScreen").classList.add("hidden");mealDraft=null;mealDraftOriginal="";
+ if(mealEditorDirty()&&!confirm(mealEditorEntryId!=null?"Discard unsaved changes to this entry?":"Discard unsaved changes to this meal?"))return;
+ leaveMealEditor();
  if(mealEditorReturnTo==="meals")openMealsScreen();
 }
+// The diary fields of a logged meal, all derived from its recipe copy and the amount eaten.
+function loggedMealFields(recipe,amount,unit){
+ const servingGrams=mealServingWeightGrams(recipe),servings=mealLogServings(recipe,amount,unit);
+ return {name:recipe.name,brand:"",serving:servingGrams>0?`Meal (${fmt(servingGrams)} g)`:"1 meal serving",servingGrams,portionLabel:unit==="gram"?`${fmt(amount)} g`:`${fmtMealAmount(amount)}×`,portionUnit:unit,portionAmount:amount,source:LOGGED_MEAL_SOURCE,multiplier:servings,...loggedMealTotals(recipe,servings),...mealUnreportedField(recipe),recipe};
+}
+function readMealDraftInputs(){
+ mealDraft.name=String(document.getElementById("mealNameInput").value||"").trim();
+ mealDraft.description=String(document.getElementById("mealDescriptionInput").value||"").trim();
+ mealDraft.servings=mealRecipeServings({...mealDraft,servings:document.getElementById("mealServingsInput").value});
+ const servingSizeValue=Number(document.getElementById("mealServingSizeInput")?.value);
+ if(Number.isFinite(servingSizeValue)&&servingSizeValue>0&&servingSizeValue<=10000)mealDraft.servingSizeGrams=servingSizeValue;else delete mealDraft.servingSizeGrams;
+}
+// "Save for this entry" changes only this diary entry. "Save to recipe" also writes the
+// name, ingredients and servings to the saved recipe (or saves it as a new recipe when it
+// was deleted). Other diary entries keep their own copies either way.
+function saveLoggedMealEntry(toRecipe=false){
+ if(!mealDraft||mealEditorEntryId==null)return false;
+ const entry=mealEditorEntry();if(!entry){showToast("This diary entry no longer exists.");leaveMealEditor();render();return false;}
+ readMealDraftInputs();
+ const name=mealDraft.name;if(!name){showToast("Enter a name for this meal.");document.getElementById("mealNameInput").focus();return false;}
+ if(!(mealDraft.ingredients||[]).length){showToast("Add at least one ingredient, or delete the entry from the diary.");return false;}
+ const unit=mealLogUnit,amount=mealLogAmountValue(document.getElementById("mealAmountEatenInput")?.value,unit);
+ if(!amount){showToast("Enter an amount greater than zero.");document.getElementById("mealAmountEatenInput")?.focus();return false;}
+ const recipe=mealRecipeSnapshot(mealDraft);
+ if(!(mealLogServings(recipe,amount,unit)>0)){showToast("This meal has no weight yet. Enter the amount in servings.");return false;}
+ const now=new Date().toISOString();let recipeId=entry.mealId;
+ if(toRecipe){
+  const index=meals.findIndex(x=>String(x.id)===String(mealDraft.id)),base=index>=0?meals[index]:{id:mealId(),createdAt:now};
+  const updated={...base,name,description:mealDraft.description,servings:recipe.servings,ingredients:JSON.parse(JSON.stringify(recipe.ingredients)),updatedAt:now};
+  if(recipe.servingSizeGrams)updated.servingSizeGrams=recipe.servingSizeGrams;else delete updated.servingSizeGrams;
+  if(index>=0)meals[index]=updated;else meals.push(updated);
+  recipeId=updated.id;
+ }
+ const fields=loggedMealFields(recipe,amount,unit),next={...entry,...fields,updatedAt:now};
+ if(!fields.unreported)delete next.unreported;
+ if(recipeId!=null)next.mealId=recipeId;
+ foods=foods.map(f=>f===entry?next:f);
+ persist();autoUpdateLoggingCompleteness(next.date);leaveMealEditor();render();renderMeals();renderMealsScreen();renderMyFoodViews();
+ if(toRecipe)showToast(`Updated the “${name}” recipe too.`);
+ return true;
+}
+function mealEditorHeaderSave(){return mealEditorEntryId!=null?saveLoggedMealEntry(false):saveMealDraft()}
+function mealEditorSecondaryAction(){return mealEditorEntryId!=null?saveLoggedMealEntry(true):saveMealDraft()}
+function mealEditorPrimaryAction(){return mealEditorEntryId!=null?saveLoggedMealEntry(false):saveMealAndLog()}
 function mealIngredientCardMarkup(ingredient){
  const id=escapeHTML(ingredient.id),name=String(ingredient.name||"ingredient"),multiplier=Math.max(0,Number(ingredient.multiplier)||0),scaled={...ingredient};
  ["calories","protein","carbs","fat"].forEach(key=>{scaled[key]=(Number(ingredient[key])||0)*multiplier});
- const portion=ingredient.portionLabel||`${fmt(multiplier)} × ${ingredient.serving||"serving"}`;
+ const portion=String(ingredient.portionLabel||`${fmt(multiplier)} × ${ingredient.serving||"serving"}`).trim();
+ // The amount leads the row ("43 g pasta", "2 eggs"); a gram equivalent in brackets moves to the detail line.
+ const split=portion.match(/^(.+?)\s*\(([^()]+)\)$/),amount=split?split[1]:portion,extra=split?split[2]:"";
  const brand=ingredient.brand?`<span class="food-brand-inline">· ${escapeHTML(ingredient.brand)}</span>`:"";
- return `<div class="ql-food-card meal-ingredient-row"><button type="button" class="ql-food-main meal-ingredient-main" onclick="editMealIngredient('${id}')" aria-label="Open ${escapeHTML(name)}"><div class="food-title-line"><span class="ql-food-name">${escapeHTML(name)}</span>${brand}</div><div class="ql-food-meta"><strong>${fmtWhole(scaled.calories)}</strong> kcal · ${escapeHTML(portion)} · ${macroInlineMarkup(scaled,{unit:""})}</div>${foodMacroBarMarkup(scaled)}</button><div class="meal-ingredient-actions"><button type="button" class="meal-ingredient-action-hit meal-ingredient-edit" onclick="editMealIngredient('${id}')" aria-label="Edit ${escapeHTML(name)}"><span class="meal-ingredient-action-pill">Edit</span></button><button type="button" class="meal-ingredient-action-hit meal-ingredient-remove" onclick="removeMealIngredient('${id}')" aria-label="Delete ${escapeHTML(name)}"><span class="meal-ingredient-action-pill">Delete</span></button></div></div>`;
+ return `<div class="ql-food-card meal-ingredient-row"><button type="button" class="ql-food-main meal-ingredient-main" onclick="editMealIngredient('${id}')" aria-label="Open ${escapeHTML(amount)} ${escapeHTML(name)}"><div class="food-title-line meal-ingredient-title"><span class="meal-ingredient-amount">${escapeHTML(amount)}</span><span class="ql-food-name">${escapeHTML(name)}</span>${brand}</div><div class="ql-food-meta"><strong>${fmtWhole(scaled.calories)}</strong> kcal${extra?` · ${escapeHTML(extra)}`:""} · ${macroInlineMarkup(scaled,{unit:""})}</div>${foodMacroBarMarkup(scaled)}</button><div class="meal-ingredient-actions"><button type="button" class="meal-ingredient-action-hit meal-ingredient-edit" onclick="editMealIngredient('${id}')" aria-label="Edit ${escapeHTML(name)}"><span class="meal-ingredient-action-pill">Edit</span></button><button type="button" class="meal-ingredient-action-hit meal-ingredient-remove" onclick="removeMealIngredient('${id}')" aria-label="Delete ${escapeHTML(name)}"><span class="meal-ingredient-action-pill">Delete</span></button></div></div>`;
 }
 function renderMealEditor(){
  if(!mealDraft)return;
@@ -11757,7 +12072,7 @@ function renderMealEditor(){
  document.getElementById("mealTotalProtein").textContent=fmtWhole(totals.protein)+"g";
  document.getElementById("mealTotalFat").textContent=fmtWhole(totals.fat)+"g";
  renderMealMacroSplit("mealMacroSplit","mealPct",totals);
- document.getElementById("mealManageRow")?.classList.toggle("hidden",!meals.some(x=>String(x.id)===String(mealDraft.id)));
+ document.getElementById("mealManageRow")?.classList.toggle("hidden",mealEditorEntryId!=null||!meals.some(x=>String(x.id)===String(mealDraft.id)));
  const whole=document.getElementById("mealWholeRecipe");if(whole)whole.textContent=servings!==1&&items.length?`Whole recipe ${fmtWhole(totals.calories*servings)} kcal`:"";
  const more=document.getElementById("mealMoreNutrientsList");
  if(more){
@@ -11767,7 +12082,7 @@ function renderMealEditor(){
  const servingsInput=document.getElementById("mealServingsInput");if(servingsInput&&document.activeElement!==servingsInput)servingsInput.value=String(servings);
  const servingSizeInput=document.getElementById("mealServingSizeInput");if(servingSizeInput&&document.activeElement!==servingSizeInput)servingSizeInput.value=mealDraft.servingSizeGrams>0?String(mealDraft.servingSizeGrams):"";
  const amountInput=document.getElementById("mealAmountEatenInput");if(amountInput&&document.activeElement!==amountInput)amountInput.value=mealAmountEaten?String(mealAmountEaten):"";
- const logButton=document.getElementById("mealSaveLogButton");if(logButton)logButton.textContent=`Save & log ${selectedDate===today()?"today":formatShortDate(selectedDate)}`;
+ const logButton=document.getElementById("mealSaveLogButton");if(logButton)logButton.textContent=mealEditorEntryId!=null?"Save for this entry":`Save & log ${selectedDate===today()?"today":formatShortDate(selectedDate)}`;
  updateMealAmountPreview();
  root.innerHTML=items.map(mealIngredientCardMarkup).join("");
 }
@@ -11800,13 +12115,13 @@ function saveMealDraft(options={}){
  mealDraft.updatedAt=new Date().toISOString();
  const existingIndex=meals.findIndex(x=>String(x.id)===String(mealDraft.id));
  if(existingIndex>=0)meals[existingIndex]=JSON.parse(JSON.stringify(mealDraft));else meals.push(JSON.parse(JSON.stringify(mealDraft)));
- persist();mealDraftOriginal=JSON.stringify(mealDraft);renderMeals();renderMealsScreen();renderSavedFoods();
+ persist();mealDraftOriginal=JSON.stringify(mealDraft);renderMeals();renderMealsScreen();renderMyFoodViews();
  if(!options.keepOpen){document.getElementById("mealEditorScreen").classList.add("hidden");mealDraft=null;mealDraftOriginal="";if(mealEditorReturnTo==="meals")openMealsScreen();else showToast(`Saved “${name}” to My meals.`);}
  return true;
 }
 function saveMealAndLog(){if(!mealDraft)return;if(!(mealDraft.ingredients||[]).length){showToast("Add at least one ingredient before logging this meal.");return;}const unit=mealLogUnit,amount=mealLogAmountValue(document.getElementById("mealAmountEatenInput")?.value,unit);if(!amount){showToast("Enter an amount greater than zero.");document.getElementById("mealAmountEatenInput")?.focus();return;}if(!saveMealDraft({keepOpen:true}))return;const id=mealDraft.id;document.getElementById("mealEditorScreen").classList.add("hidden");mealDraft=null;mealDraftOriginal="";logSavedMeal(id,amount,unit);}
 function duplicateMealFromEditor(){if(!mealDraft)return;const id=mealDraft.id;if(!meals.some(x=>String(x.id)===String(id)))return;if(JSON.stringify(mealDraft)!==mealDraftOriginal&&!confirm("Duplicate the saved version? Unsaved changes to this meal will be discarded."))return;mealDraftOriginal=JSON.stringify(mealDraft);duplicateSavedMeal(id);}
-function deleteMealFromEditor(){if(!mealDraft)return;const id=mealDraft.id,meal=meals.find(x=>String(x.id)===String(id));if(!meal)return;if(!confirm(`Delete “${meal.name}” from My meals?`))return;meals=meals.filter(x=>String(x.id)!==String(id));persist();document.getElementById("mealEditorScreen").classList.add("hidden");mealDraft=null;mealDraftOriginal="";renderMeals();renderMealsScreen();renderSavedFoods();if(mealEditorReturnTo==="meals")openMealsScreen();}
+function deleteMealFromEditor(){if(!mealDraft)return;const id=mealDraft.id,meal=meals.find(x=>String(x.id)===String(id));if(!meal)return;if(!confirm(`Delete “${meal.name}” from My meals?`))return;meals=meals.filter(x=>String(x.id)!==String(id));persist();document.getElementById("mealEditorScreen").classList.add("hidden");mealDraft=null;mealDraftOriginal="";renderMeals();renderMealsScreen();renderMyFoodViews();if(mealEditorReturnTo==="meals")openMealsScreen();}
 function removeMealIngredient(id){if(!mealDraft)return;mealDraft.ingredients=(mealDraft.ingredients||[]).filter(x=>String(x.id)!==String(id));renderMealEditor();}
 function duplicateSavedMeal(id){
  const original=meals.find(x=>String(x.id)===String(id));if(!original)return;
@@ -11815,23 +12130,20 @@ function duplicateSavedMeal(id){
  const now=new Date().toISOString(),copy=JSON.parse(JSON.stringify(original));
  copy.id=mealId();copy.name=name;copy.createdAt=now;copy.updatedAt=now;
  copy.ingredients=(copy.ingredients||[]).map(ingredient=>({...ingredient,id:"ing_"+(crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+Math.random().toString(36).slice(2))}));
- meals.push(copy);persist();renderMeals();renderMealsScreen();renderSavedFoods();openMealEditor(copy.id);showToast("Meal duplicated. Edit the copy to adjust its ingredients.");
+ meals.push(copy);persist();renderMeals();renderMealsScreen();renderMyFoodViews();openMealEditor(copy.id);showToast("Meal duplicated. Edit the copy to adjust its ingredients.");
 }
-function deleteSavedMeal(id){const meal=meals.find(x=>String(x.id)===String(id));if(!meal)return;if(!confirm(`Delete “${meal.name}” from My meals?`))return;meals=meals.filter(x=>String(x.id)!==String(id));persist();renderMeals();renderMealsScreen();renderSavedFoods();showToast("Meal deleted.");}
+function deleteSavedMeal(id){const meal=meals.find(x=>String(x.id)===String(id));if(!meal)return;if(!confirm(`Delete “${meal.name}” from My meals?`))return;meals=meals.filter(x=>String(x.id)!==String(id));persist();renderMeals();renderMealsScreen();renderMyFoodViews();showToast("Meal deleted.");}
 let lastMealLog={key:"",at:0};
 function logSavedMeal(id,amountEaten=1,unitValue="serving"){
  const meal=meals.find(x=>String(x.id)===String(id));if(!meal)return false;
  const unit=unitValue==="gram"?"gram":"serving",amount=mealLogAmountValue(amountEaten,unit);if(!amount){showToast("Enter an amount greater than zero.");return false;}
- const per=mealPerServingTotals(meal);if(!(meal.ingredients||[]).length){showToast("This meal has no ingredients yet.");return false;}
- const servingGrams=mealServingWeightGrams(meal),servings=mealLogServings(meal,amount,unit);
+ if(!(meal.ingredients||[]).length){showToast("This meal has no ingredients yet.");return false;}
+ const servings=mealLogServings(meal,amount,unit);
  if(!(servings>0)){showToast("This meal has no weight yet. Log it by servings.");return false;}
  // A repeated tap on the same meal within 1.5 s is treated as one log, never a duplicate diary line.
  const guardKey=`${meal.id}|${selectedDate}`,nowMs=Date.now();if(lastMealLog.key===guardKey&&nowMs-lastMealLog.at<1500)return false;lastMealLog={key:guardKey,at:nowMs};
- const totals=Object.fromEntries(MEAL_NUTRIENTS.map(key=>[key,per[key]*servings]));
  const now=new Date().toISOString();
- const serving=servingGrams>0?`Meal (${fmt(servingGrams)} g)`:"1 meal serving";
- const portionLabel=unit==="gram"?`${fmt(amount)} g`:`${fmtMealAmount(amount)}×`;
- const entry={id:crypto.randomUUID?crypto.randomUUID():String(Date.now()),date:selectedDate,name:meal.name,brand:"",serving,servingGrams,portionLabel,portionUnit:unit,portionAmount:amount,source:"Saved meal",multiplier:servings,mealId:meal.id,...totals,...mealUnreportedField(meal),timestamp:now,updatedAt:now};
+ const entry={id:crypto.randomUUID?crypto.randomUUID():String(Date.now()),date:selectedDate,...loggedMealFields(mealRecipeSnapshot(meal),amount,unit),mealId:meal.id,timestamp:now,updatedAt:now};
  foods.push(entry);persist();autoUpdateLoggingCompleteness(entry.date);promptYesterdayCompleteAfterFirstLog(entry.date);render();document.getElementById("mealEditorScreen").classList.add("hidden");document.getElementById("mealsScreen").classList.add("hidden");mealDraft=null;mealDraftOriginal="";
  showToast(`Added “${meal.name}” to ${entry.date===today()?"today":formatShortDate(entry.date)}.`);
  return true;
@@ -11886,42 +12198,8 @@ function confirmMealLogSheet(){
 }
 function editMealFromLogSheet(){const meal=mealLogSheetMeal();closeMealLogSheet();if(meal)openMealEditor(meal.id);}
 document.addEventListener("keydown",event=>{if(event.key==="Escape"&&!document.getElementById("mealLogSheet")?.classList.contains("hidden")){event.preventDefault();event.stopPropagation();closeMealLogSheet()}},true);
-function mealFoodCandidates(){
- const byIdentity=new Map(),lastUsedByIdentity=new Map();
- const activityTime=(food,explicit)=>{
-  const raw=explicit??food?._collectionSortTime??food?.lastUsed??food?.timestamp??food?.updatedAt??food?.createdAt??food?.date??"";
-  if(typeof raw==="number"&&Number.isFinite(raw))return raw<1e12?raw*1000:raw;
-  const text=String(raw||"").trim();
-  if(!text)return 0;
-  const parsed=Date.parse(text.includes("T")?text:(/^\d{4}-\d{2}-\d{2}$/.test(text)?text+"T23:59:59":text));
-  return Number.isFinite(parsed)?parsed:0;
- };
- const noteUse=(food,stamp)=>{
-  if(!String(food?.name||"").trim())return;
-  const key=foodIdentityKey(food);if(!key||key==="|")return;
-  const time=activityTime(food,stamp);
-  if(time>(lastUsedByIdentity.get(key)||0))lastUsedByIdentity.set(key,time);
- };
- // Explicit recent-use timestamps take priority; diary history supplies activity
- // for foods that are saved or appear only as snapshots in a meal.
- const savedCollection=savedFoodCollectionCandidates();
- for(const food of recentFoods)noteUse(food,food.lastUsed||food.timestamp||food.updatedAt||food.createdAt||food.date);
- for(const food of savedCollection)noteUse(food,food.lastUsed||food.timestamp||food.updatedAt||food.createdAt||food.date||food._collectionSortTime);
- for(const food of foods)noteUse(food,food.timestamp||food.updatedAt||food.createdAt||food.date);
- let sequence=0;
- for(const food of [...recentFoods,...savedCollection]){
-  if(!String(food?.name||"").trim())continue;
-  const key=foodIdentityKey(food);if(!key||key==="|")continue;
-  const existing=byIdentity.get(key),candidate={food:{...food},recordStamp:activityTime(food),sequence:sequence++};
-  if(!existing||candidate.recordStamp>existing.recordStamp)byIdentity.set(key,candidate);
- }
- return [...byIdentity.entries()].sort(([keyA,a],[keyB,b])=>{
-  const usedA=lastUsedByIdentity.get(keyA)||a.recordStamp,usedB=lastUsedByIdentity.get(keyB)||b.recordStamp;
-  if(usedA!==usedB)return usedB-usedA;
-  if(a.recordStamp!==b.recordStamp)return b.recordStamp-a.recordStamp;
-  return a.sequence-b.sequence;
- }).map(([,item])=>item.food);
-}
+// The ingredient picker lists My foods in order of last use.
+function mealFoodCandidates(){return myFoods.map(food=>({...food}))}
 function openMealIngredientPicker(){if(!mealDraft)return;mealPickerSelectedKeys=new Set();document.getElementById("mealIngredientSearch").value="";mealGeminiFoodSearchMatches=[];mealGeminiFoodSearchMeta={market:"",marketCode:"",citations:[],query:""};const onlineRoot=document.getElementById("mealIngredientGeminiResults"),onlineStatus=document.getElementById("mealIngredientGeminiStatus");if(onlineRoot)onlineRoot.innerHTML="";if(onlineStatus){onlineStatus.textContent="";onlineStatus.classList.add("hidden")}renderMealIngredientPicker();document.getElementById("mealIngredientPicker").classList.remove("hidden");}
 function closeMealIngredientPicker(){document.getElementById("mealIngredientPicker").classList.add("hidden");}
 function updateMealIngredientPickerActions(){
@@ -11944,7 +12222,7 @@ function renderMealIngredientPicker(){
   const key=foodIdentityKey(food),checked=mealPickerSelectedKeys.has(key);
   const brand=food.brand?`<span class="food-brand-inline">· ${escapeHTML(food.brand)}</span>`:"";
   return `<div class="ql-food-card meal-picker-row"><label class="meal-picker-check-label"><input type="checkbox" class="meal-picker-check" aria-label="Select ${escapeHTML(food.name||"food")}" ${checked?"checked":""} onchange="toggleMealIngredientCandidate(${index},this.checked)"><span class="ql-food-main"><span class="food-title-line"><span class="ql-food-name">${escapeHTML(food.name||"Unnamed food")}</span>${brand}</span><span class="ql-food-meta"><strong>${fmtWhole(food.calories)}</strong> kcal · ${escapeHTML(food.serving||"per serving")} · ${macroInlineMarkup(food,{unit:""})}</span>${foodMacroBarMarkup(food)}</span></label><button type="button" class="ql-log-button meal-picker-add-action" onclick="selectMealIngredientCandidate(${index})" aria-label="Add ${escapeHTML(food.name||"food")}">Add</button></div>`;
- }).join(""):'<div class="text-center muted text-sm py-4">No saved or recent matches.</div>';
+ }).join(""):'<div class="text-center muted text-sm py-4">No matches in My foods.</div>';
  updateMealIngredientPickerActions();
 }
 function addSelectedMealIngredients(){
@@ -11955,7 +12233,7 @@ function addSelectedMealIngredients(){
  for(const food of selected){
   const key=foodIdentityKey(food);if(!key||key==="|")continue;
   if(existing.has(key)){skipped++;continue;}
-  const ingredient={...food};delete ingredient._recipeIngredient;delete ingredient._recipeMealId;delete ingredient._recipeIngredientId;delete ingredient._recipeMealName;delete ingredient._collectionSortTime;delete ingredient._label;delete ingredient._localKind;
+  const ingredient=myFoodDefinition(food);
   Object.assign(ingredient,{id:"ing_"+(crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+Math.random().toString(36).slice(2)),multiplier:1,portionLabel:`1 × ${String(food.serving||"label serving")}`,portionUnit:"serving",portionAmount:1,updatedAt:now});
   mealDraft.ingredients=mealDraft.ingredients||[];mealDraft.ingredients.push(ingredient);existing.add(key);added++;
  }
@@ -11991,28 +12269,14 @@ function commitMealIngredient(base,multiplier){
  if(!(multiplier>0)||!Number.isFinite(multiplier)){showToast("Enter a valid ingredient amount.");return false;}
  const ingredient={...base,id:mealIngredientTargetId||("ing_"+(crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+Math.random().toString(36).slice(2))),multiplier,portionLabel:getPortionLabel(),portionUnit:document.getElementById("portionUnit")?.value||"serving",portionAmount:number("portionAmount"),updatedAt:new Date().toISOString()};
  if(mealIngredientTargetId){mealDraft.ingredients=(mealDraft.ingredients||[]).map(row=>String(row.id)===String(mealIngredientTargetId)?ingredient:row);}else{mealDraft.ingredients=mealDraft.ingredients||[];mealDraft.ingredients.push(ingredient);}
- addToRecents(base);persist();mealIngredientCaptureMode=false;mealIngredientTargetId=null;document.body.classList.remove("meal-ingredient-mode");closeFoodModal();document.getElementById("mealEditorScreen").classList.remove("hidden");renderMealEditor();return true;
+ if(!mealIngredientTargetId){const record=saveEditorFoodDefinition(base);recordMyFoodUse(record);}
+ persist();mealIngredientCaptureMode=false;mealIngredientTargetId=null;document.body.classList.remove("meal-ingredient-mode");closeFoodModal();document.getElementById("mealEditorScreen").classList.remove("hidden");renderMealEditor();return true;
 }
 function saveMealIngredient(){const base=currentBaseFood(),multiplier=getMultiplier();commitMealIngredient(base,multiplier);}
-function saveMealIngredientAndTemplate(){
- const base=currentBaseFood(),multiplier=getMultiplier();if(!String(base.name||"").trim()){showToast("Enter a food name before saving.");return;}if(!(multiplier>0)||!Number.isFinite(multiplier)){showToast("Enter a valid ingredient amount.");return;}
- const identity=foodIdentityKey(base),existingIndex=savedFoods.findIndex(x=>foodIdentityKey(x)===identity);
- if(existingIndex>=0&&!confirm("A saved food with this name and brand already exists. Replace that entry and add it to the meal?"))return;
- const id=existingIndex>=0?savedFoods[existingIndex].id:(crypto.randomUUID?crypto.randomUUID():String(Date.now()));
- const item={...base,id,updatedAt:new Date().toISOString()};if(existingIndex>=0)savedFoods[existingIndex]=item;else savedFoods.push(item);
- if(commitMealIngredient(base,multiplier)){persist();renderSavedFoods();showToast("Food saved to My Foods and added to the meal.");}
-}
-function configureMealIngredientModal(){
- const modal=document.getElementById("foodModal"),buttons=modal?.querySelectorAll(".food-modal-footer button");if(!buttons||buttons.length<2)return;
- if(mealIngredientCaptureMode){document.body.classList.add("meal-ingredient-mode");document.getElementById("foodModalTitle").textContent=pendingLabelPhotoUrl?"Scan ingredient label":"Add meal ingredient";buttons[0].textContent="☆ Save to My Foods + Add";buttons[0].onclick=saveMealIngredientAndTemplate;buttons[1].textContent="Add ingredient";buttons[1].onclick=saveMealIngredient;}
- else{document.body.classList.remove("meal-ingredient-mode");buttons[0].textContent="☆ Save to My Foods";buttons[0].onclick=saveFoodTemplate;buttons[1].textContent="Add to diary";buttons[1].onclick=saveFood;}
-}
 const macroTrackMealOriginalOpenFoodModal=openFoodModal;
-openFoodModal=function(manual,data=null){macroTrackMealOriginalOpenFoodModal(manual,data);configureMealIngredientModal();};
+openFoodModal=function(manual,data=null){macroTrackMealOriginalOpenFoodModal(manual,data);configureFoodModalButtons();if(mealIngredientCaptureMode)document.getElementById("foodModalTitle").textContent=pendingLabelPhotoUrl?"Scan ingredient label":"Add meal ingredient";};
 const macroTrackMealOriginalCloseFoodModal=closeFoodModal;
 closeFoodModal=function(){const wasMealIngredient=mealIngredientCaptureMode;mealIngredientCaptureMode=false;mealIngredientTargetId=null;document.body.classList.remove("meal-ingredient-mode");macroTrackMealOriginalCloseFoodModal();if(wasMealIngredient&&mealDraft){document.getElementById("mealEditorScreen").classList.remove("hidden");renderMealEditor();}};
-const macroTrackMealOriginalSaveFood=saveFood;
-saveFood=function(){if(mealIngredientCaptureMode){saveMealIngredient();return;}return macroTrackMealOriginalSaveFood();};
 const macroTrackMealOriginalScanLabel=scanLabel;
 scanLabel=async function(event){await macroTrackMealOriginalScanLabel(event);if(mealIngredientCaptureMode&&document.getElementById("foodModal").classList.contains("hidden")){mealIngredientCaptureMode=false;mealIngredientTargetId=null;document.body.classList.remove("meal-ingredient-mode");document.getElementById("mealEditorScreen").classList.remove("hidden");renderMealEditor();}};
 const mealPhotoInput=document.getElementById("photoInput");if(mealPhotoInput)mealPhotoInput.addEventListener("cancel",()=>{if(mealIngredientCaptureMode){mealIngredientCaptureMode=false;mealIngredientTargetId=null;document.body.classList.remove("meal-ingredient-mode");document.getElementById("mealEditorScreen").classList.remove("hidden");}});
@@ -12022,81 +12286,6 @@ const mealServingsInput=document.getElementById("mealServingsInput");if(mealServ
 const mealServingSizeInput=document.getElementById("mealServingSizeInput");if(mealServingSizeInput)mealServingSizeInput.addEventListener("input",()=>{if(!mealDraft)return;const value=Number(mealServingSizeInput.value);if(mealServingSizeInput.value.trim()!==""&&Number.isFinite(value)&&value>0&&value<=10000)mealDraft.servingSizeGrams=value;else delete mealDraft.servingSizeGrams;updateMealAmountPreview();});
 const macroTrackMealOriginalRenderLabelReaderToggle=renderLabelReaderToggle;
 renderLabelReaderToggle=function(){macroTrackMealOriginalRenderLabelReaderToggle();renderMealLabelReaderToggle();};
-
-// Search and Browse use the same compact row layout as My saved foods.
-// Online database records keep their existing review/select card because they
-// are not yet persisted local records with an editable identity.
-const macroTrackOriginalFoodResultCard=foodResultCard;
-foodResultCard=function(food,index,kind,brandQuery=""){
- if(kind!=="local")return macroTrackOriginalFoodResultCard(food,index,kind,brandQuery);
- const brand=food.brand?`<span class="food-brand-inline">· ${escapeHTML(food.brand)}</span>`:"";
- const details=`${fmtWhole(food.calories)} kcal · ${macroInlineMarkup(food)}`;
- const content=`<div class="food-search-local-row"><div class="food-search-row-main"><div class="food-title-line"><span class="font-semibold text-sm">${escapeHTML(food.name||"Unnamed food")}</span>${brand}</div><div class="food-search-row-details">${details}</div></div><div class="food-search-row-actions"><button type="button" class="primary" onclick="addFoodSearchCandidate(${index})">Log</button><button type="button" class="secondary" onclick="editFoodSearchCandidate(${index})">Edit</button></div></div>`;
- return foodSwipeRow(food,food._recipeIngredient?"recipe":food._localKind==="saved"?"saved":"recent",content,false);
-};
-function logRecipeIngredientFood(food){
- if(!food)return;
- const data={...food};delete data._recipeIngredient;delete data._recipeMealId;delete data._recipeIngredientId;delete data._recipeMealName;delete data._collectionSortTime;delete data._localKind;delete data._label;delete data._searchScore;delete data._brandMatch;
- openFoodModal(true,data);
- const title=document.getElementById("foodModalTitle");if(title)title.textContent="Log recipe ingredient";
-}
-function editRecipeIngredientSource(food){
- if(!food)return;
- const meal=meals.find(item=>String(item.id)===String(food._recipeMealId));
- if(!meal){logRecipeIngredientFood(food);showToast("The source meal is no longer available. You can save this food to My Foods instead.");return;}
- const ingredient=(meal.ingredients||[]).find(item=>String(item.id)===String(food._recipeIngredientId));
- if(!ingredient){logRecipeIngredientFood(food);showToast("The source ingredient is no longer available.");return;}
- const library=document.getElementById("foodLibraryScreen");if(library&&!library.classList.contains("hidden"))closeFoodBrowse();
- openMealEditor(meal.id);editMealIngredient(ingredient.id);
-}
-function addFoodSearchCandidate(index){
- const food=localFoodSearchMatches[index];if(!food)return;
- openFromQuickLogSearch(()=>{
-  if(food._recipeIngredient)logRecipeIngredientFood(food);
-  else if(food._localKind==="saved")useSavedFood(food.id);else openRecentFoodEntry(food);
- });
-}
-function editFoodSearchCandidate(index){
- const food=localFoodSearchMatches[index];if(!food)return;
- if(food._recipeIngredient)editRecipeIngredientSource(food);
- else if(food._localKind==="saved")editSavedFood(food.id);else editRecentFood(food);
-}
-function openRecentFoodEntry(food){
- if(!food)return;
- const data={...food};delete data._localKind;delete data._label;delete data._searchScore;delete data._brandMatch;
- openFoodModal(true,data);
- document.getElementById("foodModalTitle").textContent="Add recent food";
-}
-function editRecentFood(value){
- const source=value&&typeof value==="object"?value:recentFoods.find(item=>String(item.id)===String(value));if(!source)return;
- const existing=recentFoods.find(item=>String(item.id)===String(source.id))||recentFoods.find(item=>foodIdentityKey(item)===foodIdentityKey(source));
- const id=existing?.id||("recent-"+(crypto.randomUUID?crypto.randomUUID():Date.now()));
- const data={...source};delete data._localKind;delete data._label;delete data._searchScore;delete data._brandMatch;
- openFoodModal(true,data);
- editingRecentFoodId=id;editingRecentFoodOriginal=existing?{...existing}:{...source,id};
- document.getElementById("foodModalTitle").textContent="Edit recent food";
- const saveButton=document.querySelector(".food-modal-footer button");
- if(saveButton&&!mealIngredientCaptureMode){saveButton.textContent="Save changes";saveButton.onclick=saveRecentFoodChanges;}
-}
-function saveRecentFoodChanges(){
- const id=editingRecentFoodId,old=editingRecentFoodOriginal||recentFoods.find(item=>String(item.id)===String(id));
- if(id==null||!old){showToast("This recent food is no longer available.");return;}
- const base=currentBaseFood();
- if(!String(base.name||"").trim()){showToast("Enter a food name before saving.");return;}
- const key=foodIdentityKey(base);
- const duplicate=recentFoods.find(item=>String(item.id)!==String(id)&&foodIdentityKey(item)===key);
- if(duplicate){showToast("Another recent food already has this name and brand. Edit that entry instead.");return;}
- const now=new Date().toISOString();
- const updated={...base,id,lastUsed:old.lastUsed||old.timestamp||old.updatedAt||now,updatedAt:now};
- recentFoods=recentFoods.filter(item=>String(item.id)!==String(id)&&foodIdentityKey(item)!==key);
- recentFoods.unshift(updated);recentFoods=recentFoods.slice(0,RECENT_FOODS_LIMIT);
- editingRecentFoodId=null;editingRecentFoodOriginal=null;
- persist();closeFoodModal();render();
- if(!document.getElementById("foodLibraryScreen").classList.contains("hidden"))renderFoodBrowse();
- showToast("Recent food updated. Existing diary entries were not changed.");
-}
-const macroTrackRecentOriginalCloseFoodModal=closeFoodModal;
-closeFoodModal=function(){editingRecentFoodId=null;editingRecentFoodOriginal=null;return macroTrackRecentOriginalCloseFoodModal();};
 
 let activeFoodSwipePointer=null;
 let suppressFoodSwipeClick={row:null,until:0};
@@ -12141,10 +12330,6 @@ function animateFoodSwipeDeleteCommit(row,offset){
   front.addEventListener("transitionend",onEnd);
   timer=setTimeout(finish,190);
  });
-}
-function refreshFoodCollectionViews(){
- render();
- const library=document.getElementById("foodLibraryScreen");if(library&&!library.classList.contains("hidden"))renderFoodBrowse();
 }
 let foodSwipeDeletePageLock=null;
 function foodSwipeCaptureInlineStyles(element,properties){
@@ -12269,27 +12454,18 @@ function cancelFoodSwipeDelete(){dismissFoodSwipeDeleteConfirm(true);}
 function confirmFoodSwipeDelete(row){
  if(!row)return false;
  if(pendingFoodSwipeDelete)dismissFoodSwipeDeleteConfirm(true);
- const kind=String(row.dataset.foodKind||"recent");
+ const kind=String(row.dataset.foodKind||"my");
  const id=decodeFoodSwipeValue(row.dataset.foodId),identity=decodeFoodSwipeValue(row.dataset.foodIdentity);
  const rowName=decodeFoodSwipeValue(row.dataset.foodName);
  const name=String(rowName||"this food");
- let message="This removes the item from this list.";
- if(kind==="diary"){
-  const current=id?foods.find(food=>String(food.id)===id):null;
-  if(!current){closeFoodSwipeRow(row);showToast("This diary entry is no longer available.");return false;}
-  message="From your food diary";
- }else if(kind==="recipe"){
-  const key=identity||foodIdentityKey({name:rowName,brand:""});
-  if(!key||key==="|"){closeFoodSwipeRow(row);showToast("This recipe ingredient could not be identified.");return false;}
-  const matchingMeals=meals.filter(meal=>(Array.isArray(meal.ingredients)?meal.ingredients:[]).some(ingredient=>foodIdentityKey(ingredient)===key));
-  if(!matchingMeals.length){closeFoodSwipeRow(row);showToast("This recipe ingredient is no longer available.");return false;}
-  message=matchingMeals.length===1?"From 1 saved meal":"From saved meals";
- }else{
-  const saved=kind==="saved",collection=saved?savedFoods:recentFoods;
-  const current=collection.find(food=>(id&&String(food.id)===id)||(identity&&foodIdentityKey(food)===identity));
-  if(saved&&!current){closeFoodSwipeRow(row);showToast("This saved food is no longer available.");return false;}
-  message=saved?"From My saved foods":"From Recently Logged Foods";
+ // My foods: remove at once; the toast offers Undo.
+ if(kind!=="diary"){
+  if(!deleteMyFoodWithUndo(id)){closeFoodSwipeRow(row);showToast("This food is no longer in My foods.");return false;}
+  return true;
  }
+ const current=id?foods.find(food=>String(food.id)===id):null;
+ if(!current){closeFoodSwipeRow(row);showToast("This diary entry is no longer available.");return false;}
+ const message="From your food diary";
  pendingFoodSwipeDelete={row,kind,id,identity,rowName:name,returnFocus:row.querySelector('button[data-food-swipe-delete]')||document.activeElement};
  const modal=document.getElementById("foodSwipeDeleteConfirmModal");
  const title=document.getElementById("foodSwipeDeleteConfirmTitle");
@@ -12308,44 +12484,10 @@ function confirmFoodSwipeDelete(row){
 function applyFoodSwipeDelete(){
  const pending=pendingFoodSwipeDelete;if(!pending)return false;
  dismissFoodSwipeDeleteConfirm(false);
- const {row,kind,id,identity,rowName}=pending;
- const name=String(rowName||"this food");
- if(kind==="diary"){
-  const current=id?foods.find(food=>String(food.id)===id):null;
-  if(!current){closeFoodSwipeRow(row);showToast("This diary entry is no longer available.");return false;}
-  return deleteFood(id,true);
- }
- if(kind==="recipe"){
-  const key=identity||foodIdentityKey({name:rowName,brand:""});
-  if(!key||key==="|"){closeFoodSwipeRow(row);showToast("This recipe ingredient could not be identified.");return false;}
-  const matchingMeals=meals.filter(meal=>(Array.isArray(meal.ingredients)?meal.ingredients:[]).some(ingredient=>foodIdentityKey(ingredient)===key));
-  if(!matchingMeals.length){closeFoodSwipeRow(row);showToast("This recipe ingredient is no longer available.");return false;}
-  const mealLabel=matchingMeals.length===1?"1 meal":`${matchingMeals.length} meals`;
-  const now=new Date().toISOString();let removed=0;
-  meals=meals.map(meal=>{
-   const ingredients=Array.isArray(meal.ingredients)?meal.ingredients:[];
-   const kept=ingredients.filter(ingredient=>{if(foodIdentityKey(ingredient)!==key)return true;removed++;return false;});
-   return kept.length===ingredients.length?meal:{...meal,ingredients:kept,updatedAt:now};
-  });
-  persist();refreshFoodCollectionViews();
-  const mealsScreen=document.getElementById("mealsScreen");if(mealsScreen&&!mealsScreen.classList.contains("hidden"))renderMealsScreen();
-  showToast(`Removed ${name} from ${mealLabel}.`);return removed>0;
- }
- const saved=kind==="saved",collection=saved?savedFoods:recentFoods;
- const current=collection.find(food=>(id&&String(food.id)===id)||(identity&&foodIdentityKey(food)===identity));
- const resolvedName=String(current?.name||name||"this food");
- const recipeMealCount=saved&&current?meals.filter(meal=>(meal.ingredients||[]).some(ingredient=>foodIdentityKey(ingredient)===foodIdentityKey(current))).length:0;
- if(saved){
-  if(!current){closeFoodSwipeRow(row);showToast("This saved food is no longer available.");return false;}
-  const key=foodIdentityKey(current);
-  savedFoods=savedFoods.filter(food=>id?String(food.id)!==id:foodIdentityKey(food)!==key);
-  persist();refreshFoodCollectionViews();showToast(recipeMealCount?`Removed the saved-food entry. It remains available from ${recipeMealCount} saved meal(s).` : "Removed from My saved foods. Recent foods and diary entries were kept.");return true;
- }
- const key=identity||foodIdentityKey(current||{name:rowName,brand:""});
- if(!key||key==="|"){closeFoodSwipeRow(row);showToast("This recent food could not be identified.");return false;}
- recordRecentFoodTombstone(key);
- recentFoods=recentFoods.filter(food=>foodIdentityKey(food)!==key);
- persist();refreshFoodCollectionViews();showToast("Removed from Recently Logged Foods. Saved foods and diary entries were kept.");return true;
+ const {row,id}=pending;
+ const current=id?foods.find(food=>String(food.id)===id):null;
+ if(!current){closeFoodSwipeRow(row);showToast("This diary entry is no longer available.");return false;}
+ return deleteFood(id,true);
 }
 document.addEventListener("keydown",event=>{
  if(!pendingFoodSwipeDelete)return;
@@ -12998,7 +13140,6 @@ function resetAnalyticsSectionOrder(tab){saveAnalyticsSectionOrder(tab,null);app
 
 // 2.17.00: keep info popovers single-open, inside their visible panel, and dismissible.
 (function initMacroTrackInfoTips(){
- const tips=()=>Array.from(document.querySelectorAll("details.info-tip"));
  let activeTip=null, activePopover=null, activePlaceholder=null;
  const clamp=(value,min,max)=>Math.max(min,Math.min(value,Math.max(min,max)));
  function restorePopover(){
@@ -13058,10 +13199,12 @@ function resetAnalyticsSectionOrder(tab){saveAnalyticsSectionOrder(tab,null);app
   popover.classList.add("is-open");
   positionPopover(tip,popover);
  }
- tips().forEach(tip=>tip.addEventListener("toggle",()=>{
+ // Captured at the document so tips created after load (chart legends, compact notes, chart summaries) work too.
+ document.addEventListener("toggle",event=>{
+  const tip=event.target;if(!(tip instanceof HTMLDetailsElement)||!tip.classList.contains("info-tip"))return;
   if(tip.open)openInfoTip(tip);
   else if(activeTip===tip)restorePopover();
- }));
+ },true);
  // Tapping another control or the page closes the current bubble before that control acts.
  document.addEventListener("pointerdown",event=>{
   if(!activeTip)return;
@@ -13097,7 +13240,7 @@ function mealUnreportedField(meal){
 // A blank nutrient field means "not reported", which differs from a reported zero.
 // Entries saved before 2.18.15 carry no reporting list, so their zero values are
 // treated as unknown rather than as reported zeros.
-function nutrientCoverageFieldIds(key){if(key==="sodium")return ["foodSalt","foodSodium"];if(key==="vitaminD")return ["foodVitaminD"];if(key==="sugarAlcohols")return ["foodSugarAlcohols"];return ["food"+key.charAt(0).toUpperCase()+key.slice(1)]}
+function nutrientCoverageFieldIds(key){return key==="sodium"?["foodSalt","foodSodium"]:["food"+key.charAt(0).toUpperCase()+key.slice(1)]}
 function foodEditorUnreportedKeys(){
  return NUTRIENT_COVERAGE_KEYS.filter(key=>nutrientCoverageFieldIds(key).every(id=>{
   const field=document.getElementById(id);if(!field)return false;
@@ -13129,7 +13272,7 @@ function estimatedCalorieShare(entries){
  return total>0?est/total:null;
 }
 // CSV: percentages are shares of the day's logged calories (blank when no food was logged).
-const CSV_COVERAGE_LABELS={protein:"Protein",carbs:"Carbohydrates",fat:"Fat",fiber:"Fiber",sugar:"Total sugars",satFat:"Saturated fat",polyFat:"Polyunsaturated fat",monoFat:"Monounsaturated fat",transFat:"Trans fat",sodium:"Sodium/salt",cholesterol:"Cholesterol",addedSugar:"Added sugars",potassium:"Potassium",vitaminA:"Vitamin A",vitaminC:"Vitamin C",calcium:"Calcium",iron:"Iron",vitaminD:"Vitamin D",sugarAlcohols:"Sugar alcohols"};
+const CSV_COVERAGE_LABELS={fiber:"Fiber",sugar:"Total sugars",satFat:"Saturated fat",polyFat:"Polyunsaturated fat",monoFat:"Monounsaturated fat",transFat:"Trans fat",sodium:"Sodium/salt",cholesterol:"Cholesterol",addedSugar:"Added sugars",potassium:"Potassium",vitaminA:"Vitamin A",vitaminC:"Vitamin C",calcium:"Calcium",iron:"Iron"};
 function csvDayQualityHeaders(){return ["Estimated (% of kcal)",...NUTRIENT_COVERAGE_KEYS.map(key=>`${CSV_COVERAGE_LABELS[key]} reported (% of kcal)`),"Date ranges"]}
 function csvDayQualityCells(dayFoods,date){
  const pct=v=>v==null?"":Math.round(v*1000)/10;
@@ -13201,8 +13344,8 @@ function saveQuickEstimate(){
  if(!(v.calories>0)){showToast("Enter calories, even a rough guess.");document.getElementById("quickEstimateCalories")?.focus();return}
  const existing=quickEstimateEditingId!=null?foods.find(f=>String(f.id)===String(quickEstimateEditingId)):null;
  const now=new Date().toISOString(),zero={};
- const estimateCoverageKeys=NUTRIENT_COVERAGE_KEYS.filter(key=>!["protein","carbs","fat"].includes(key));for(const key of ["salt",...estimateCoverageKeys])zero[key]=0;
- const entry={id:existing?.id||(crypto.randomUUID?crypto.randomUUID():String(Date.now())),date:existing?.date||selectedDate,name:v.name,brand:"",serving:"quick add",portionLabel:v.estimated?"Estimated":"Quick add",portionUnit:"serving",portionAmount:1,servingGrams:0,piecesPerServing:0,piecesPerServingText:"",piecesPerServingEstimated:false,sourceServingOptions:[],packageWeightG:0,packagePieceCount:0,source:QUICK_ESTIMATE_SOURCE,multiplier:1,calories:v.calories,protein:v.protein,carbs:v.carbs,fat:v.fat,...zero,unreported:[...estimateCoverageKeys],timestamp:existing?.timestamp||now,updatedAt:now};
+ for(const key of ["salt",...NUTRIENT_COVERAGE_KEYS])zero[key]=0;
+ const entry={id:existing?.id||(crypto.randomUUID?crypto.randomUUID():String(Date.now())),date:existing?.date||selectedDate,name:v.name,brand:"",serving:"quick add",portionLabel:v.estimated?"Estimated":"Quick add",portionUnit:"serving",portionAmount:1,servingGrams:0,piecesPerServing:0,piecesPerServingText:"",piecesPerServingEstimated:false,sourceServingOptions:[],packageWeightG:0,packagePieceCount:0,source:QUICK_ESTIMATE_SOURCE,multiplier:1,calories:v.calories,protein:v.protein,carbs:v.carbs,fat:v.fat,...zero,unreported:[...NUTRIENT_COVERAGE_KEYS],timestamp:existing?.timestamp||now,updatedAt:now};
  if(v.estimated)entry.estimated=true;
  if(existing)foods=foods.map(f=>f.id===existing.id?entry:f);else foods.push(entry);
  persist();autoUpdateLoggingCompleteness(entry.date);recordDiagnostic("food_logged");closeQuickEstimate();render();
@@ -13256,7 +13399,7 @@ function setHormonalIud(enabled){
 // One row per date (id "day:YYYY-MM-DD") plus one per-profile on/off setting row, merged per
 // row by the shared workspace like life context. Kept apart from workout entries because
 // older builds rewrite those with their known fields only. A blank field means "not logged",
-// never zero. Descriptive only: D1/D2 never read this store and no goal changes with it.
+// never zero. Descriptive only: the maintenance estimator never reads this store and no goal changes with it.
 const ACTIVITY_EFFORTS=["easy","moderate","hard"],ACTIVITY_SLEEP_FEELS=["rested","ok","poor"],ACTIVITY_HUNGER_LEVELS=["lower","usual","higher"],ACTIVITY_ENERGY_LEVELS=["low","ok","high"],ACTIVITY_CARDIO_KINDS=["walk","run","bike","row","elliptical","stairs","hiit","other"];
 // Aerobic minutes count only workout types whose icon is in the Cardio group (or the older heart/bike icons).
 const ACTIVITY_CARDIO_ICONS=new Set(["sheet-running","sheet-walking","sheet-cycling-indoor","sheet-cycling-outdoor","sheet-rowing","sheet-elliptical","sheet-jump-rope","sheet-hiit-intervals","heart-pulse","bike"]);
@@ -13523,12 +13666,13 @@ function segmentedArrowKeys(event,selector,activate){
 // Summaries for the selected date range. Gaps stay gaps: averages use logged days only and
 // always say how many days they cover.
 function activitySummaryForRange(start,end){
- const byDate=dailyActivityByDate(),days=dayDifference(start,end)+1,steps=[],sleep=[];
+ const byDate=dailyActivityByDate(),days=dayDifference(start,end)+1,steps=[],sleep=[],todayDate=today();
  const iconByType=new Map(workoutTypes.map(type=>[type.id,type.icon])),cardioDates=new Set(workoutEntries.filter(w=>w.date>=start&&w.date<=end&&ACTIVITY_CARDIO_ICONS.has(iconByType.get(w.typeId))).map(w=>w.date));
  let moderateEq=0,easyMinutes=0,cardioDays=0,cardioDaysWithMinutes=0;
  for(let i=0;i<days;i++){
   const date=addIsoDays(start,i),row=byDate.get(date);
-  if(Number.isFinite(row?.steps))steps.push({date,value:row.steps});
+  // Today's step count is still growing, so it counts only once today is marked Complete.
+  if(Number.isFinite(row?.steps)&&(date<todayDate||getLoggingCompleteness(date)==="complete"))steps.push({date,value:row.steps});
   if(Number.isFinite(row?.sleepHours))sleep.push({date,value:row.sleepHours});
   // A cardio-icon workout and a separate cardio entry both count; a day counts as covered
   // only when each cardio part it has carries minutes.
@@ -13546,8 +13690,8 @@ function activitySummaryForRange(start,end){
    }
   }
  }
- const mean=list=>list.length?list.reduce((sum,item)=>sum+item.value,0)/list.length:null;
- return {start,end,days,steps,sleep,stepsMean:mean(steps),sleepMean:mean(sleep),shortSleepNights:sleep.filter(item=>item.value<ACTIVITY_SHORT_SLEEP_HOURS).length,moderateEq,easyMinutes,cardioDays,cardioDaysWithMinutes,moderateEqPerWeek:days>=7?moderateEq*7/days:null};
+ const mean=list=>list.length?list.reduce((sum,item)=>sum+item.value,0)/list.length:null,centre=list=>analyticsCentre(list.map(item=>item.value));
+ return {start,end,days,steps,sleep,stepsMean:mean(steps),sleepMean:mean(sleep),stepsCentre:centre(steps),sleepCentre:centre(sleep),shortSleepNights:sleep.filter(item=>item.value<ACTIVITY_SHORT_SLEEP_HOURS).length,moderateEq,easyMinutes,cardioDays,cardioDaysWithMinutes,moderateEqPerWeek:days>=7?moderateEq*7/days:null};
 }
 // Calories on Complete days after a short night versus after 7 h or more. Descriptive: the
 // days are not independent and other things (weekends, holidays) can drive both.
@@ -13558,8 +13702,7 @@ function activitySleepIntakeComparison(start,end){
   (row.sleepHours<ACTIVITY_SHORT_SLEEP_HOURS?short:enough).push(kcal.get(date));
  }
  if(short.length<5||enough.length<5)return null;
- const mean=list=>list.reduce((a,b)=>a+b,0)/list.length;
- return {shortMean:mean(short),shortCount:short.length,enoughMean:mean(enough),enoughCount:enough.length};
+ return {shortMean:analyticsCentre(short),shortCount:short.length,enoughMean:analyticsCentre(enough),enoughCount:enough.length};
 }
 function renderActivitySleepCard(start,end){
  const host=document.getElementById("activitySleepSummary"),lines=document.getElementById("activitySleepLines"),rangeLabel=document.getElementById("activitySleepRange");if(!host||!lines)return;
@@ -13567,7 +13710,7 @@ function renderActivitySleepCard(start,end){
  const s=activitySummaryForRange(start,end);
  if(rangeLabel)rangeLabel.textContent=analyticsFormatDateRange(start,end);
  const stat=(key,value,label)=>`<div class="workout-stat"><div class="value" data-analytics-value-key="${key}">${value}</div><div class="label">${label}</div></div>`;
- host.innerHTML=stat("activity-steps",s.stepsMean===null?"—":fmtWhole(s.stepsMean),"Steps a day")+stat("activity-sleep",s.sleepMean===null?"—":`${s.sleepMean.toFixed(1)} h`,"Sleep a night")+stat("activity-aerobic",s.moderateEqPerWeek===null?"—":fmtWhole(s.moderateEqPerWeek),"Aerobic min/week");
+ host.innerHTML=stat("activity-steps",s.stepsCentre===null?"—":fmtWhole(s.stepsCentre),analyticsUseMedian?"Median steps a day":"Steps a day")+stat("activity-sleep",s.sleepCentre===null?"—":`${s.sleepCentre.toFixed(1)} h`,analyticsUseMedian?"Median sleep a night":"Sleep a night")+stat("activity-aerobic",s.moderateEqPerWeek===null?"—":fmtWhole(s.moderateEqPerWeek),"Aerobic min/week");
  const out=[];
  if(!s.steps.length&&!s.sleep.length&&!s.cardioDays)out.push("Nothing logged in this date range.");
  else{
@@ -13579,51 +13722,30 @@ function renderActivitySleepCard(start,end){
  }
  lines.innerHTML=out.map(text=>`<p>${escapeHTML(text)}</p>`).join("");
 }
-// Activity shift for the maintenance card: compares the first and second half of the date
-// range. Engineering thresholds (DEC-055), not a validated detector; it never alters D1/D2.
-function activityShiftForRange(start,end){
- if(!validIsoDate(start)||!validIsoDate(end)||start>end)return null;
- const days=dayDifference(start,end)+1;if(days<28)return null;
- const half=Math.floor(days/2),firstEnd=addIsoDays(start,half-1),secondStart=addIsoDays(end,-(half-1));
- const a=activitySummaryForRange(start,firstEnd),b=activitySummaryForRange(secondStart,end),shifts=[];
- if(a.steps.length>=10&&b.steps.length>=10){
-  const diff=b.stepsMean-a.stepsMean;
-  if(Math.abs(diff)>=2500&&Math.abs(diff)>=0.25*a.stepsMean)shifts.push(`steps ${fmtWhole(a.stepsMean)} → ${fmtWhole(b.stepsMean)} a day`);
- }
- const covered=x=>x.cardioDays===0||x.cardioDaysWithMinutes>=0.8*x.cardioDays;
- if(covered(a)&&covered(b)&&(a.cardioDays+b.cardioDays)>=2){
-  const diff=b.moderateEqPerWeek-a.moderateEqPerWeek;
-  if(Math.abs(diff)>=60&&Math.abs(diff)>=0.5*Math.max(a.moderateEqPerWeek,b.moderateEqPerWeek))shifts.push(`aerobic minutes ${fmtWhole(a.moderateEqPerWeek)} → ${fmtWhole(b.moderateEqPerWeek)} a week`);
- }
- return shifts.length?{firstStart:start,firstEnd,secondStart,end,shifts}:null;
-}
-function renderActivityShiftNote(start,end){
- const node=document.getElementById("analyticsMaintenanceActivityShift");if(!node)return;
- const shift=activityTrackingEnabled()?activityShiftForRange(start,end):null;
- node.classList.toggle("hidden",!shift);
- node.textContent=shift?`Activity changed between the first and second half of this range: ${shift.shifts.join("; ")}. This model assumes steady activity.`:"";
- node.title=shift?`${analyticsFormatDateRange(shift.firstStart,shift.firstEnd)} vs ${analyticsFormatDateRange(shift.secondStart,shift.end)}`:"";
-}
 
 function lifeWeightUnit(){return document.getElementById("weightChartUnit")?.value==="kg"?"kg":"lb"}
 function formatSignedWeight(kg,unit=lifeWeightUnit(),digits=1){const v=kgToWeight(kg,unit);const r=Number(v.toFixed(digits));return `${r>0?"+":r<0?"−":""}${Math.abs(r).toFixed(digits)} ${weightUnitLabel(unit)}`}
 function dailyCaloriesByDate(){const map=new Map();for(const f of foods){if(!validIsoDate(f?.date))continue;map.set(f.date,(map.get(f.date)||0)+Math.max(0,Number(f.calories)||0))}return map}
-function meanKgBetween(from,to){const rows=weightEntries.filter(w=>!analyticsIsSyntheticWeightEntry(w)&&w.date>=from&&w.date<=to&&Number(w.kg)>0);return rows.length?rows.reduce((n,w)=>n+Number(w.kg),0)/rows.length:null}
+function meanKgBetween(from,to){const rows=weightEntries.filter(w=>w.isSynthetic!==true&&w.syntheticType!=="linear_interpolation"&&w.date>=from&&w.date<=to&&Number(w.kg)>0);return rows.length?rows.reduce((n,w)=>n+Number(w.kg),0)/rows.length:null}
 
 // Descriptive only: compares the range with the four weeks before it. It does not
-// change D1/D2 or any stored record.
+// change the maintenance estimate or any stored record.
 function dateRangeReport(range){
  const now=today();
  if(range.start>now)return {state:"upcoming",lines:[`Starts ${formatShortDate(range.start)}.`]};
- const ended=!!range.end&&range.end<now,last=ended?range.end:now,days=dayDifference(range.start,last)+1;
+ const ended=!!range.end&&range.end<now,status=getLoggingCompletenessMap(),counts=d=>analyticsFoodDayIncluded(d,status.get(d),now);
+ // Same day rules as Analytics: today counts once marked Complete (and only Complete days with that switch on).
+ const last=ended?range.end:now,totalDays=dayDifference(range.start,last)+1,days=last===now&&!counts(now)?totalDays-1:totalDays;
  const kcal=dailyCaloriesByDate(),inRange=[],before=[];
- for(let i=0;i<days;i++){const d=addIsoDays(range.start,i);if(kcal.has(d))inRange.push(kcal.get(d))}
- for(let i=1;i<=28;i++){const d=addIsoDays(range.start,-i);if(kcal.has(d))before.push(kcal.get(d))}
- const avg=inRange.length?inRange.reduce((a,b)=>a+b,0)/inRange.length:null,usual=before.length>=7?before.reduce((a,b)=>a+b,0)/before.length:null;
+ for(let i=0;i<totalDays;i++){const d=addIsoDays(range.start,i);if(kcal.has(d)&&counts(d))inRange.push(kcal.get(d))}
+ for(let i=1;i<=28;i++){const d=addIsoDays(range.start,-i);if(kcal.has(d)&&counts(d))before.push(kcal.get(d))}
+ const mean=list=>list.reduce((a,b)=>a+b,0)/list.length,avg=inRange.length?mean(inRange):null,usual=before.length>=7?mean(before):null;
+ // Shown intake follows the Median switch; the energy math below needs the mean (a sum over days).
+ const shownAvg=inRange.length?analyticsCentre(inRange):null,shownUsual=before.length>=7?analyticsCentre(before):null;
  const rangeFoods=foods.filter(f=>f.date>=range.start&&f.date<=last),estShare=estimatedCalorieShare(rangeFoods);
  const lines=[];let headline="";
- if(avg==null)lines.push("No food logged in these dates yet.");
- else lines.push(`Ate about ${fmtWhole(avg)} kcal/day (${inRange.length} of ${days} day${days===1?"":"s"} logged)${usual!=null?`, against a usual ${fmtWhole(usual)}`:""}${estShare!=null&&estShare>=0.05?` (${Math.round(estShare*100)}% estimated)`:""}.`);
+ if(avg==null)lines.push(last===now&&kcal.has(now)&&!counts(now)?"Today's food counts once you mark today Complete.":"No food logged in these dates yet.");
+ else lines.push(`Ate ${analyticsUseMedian?"a median of":"about"} ${fmtWhole(shownAvg)} kcal/day (${inRange.length} of ${days} day${days===1?"":"s"} logged)${shownUsual!=null?`, against a usual ${fmtWhole(shownUsual)}`:""}${estShare!=null&&estShare>=0.05?` (${Math.round(estShare*100)}% estimated)`:""}.`);
  let tissueKg=null;
  if(avg!=null&&usual!=null){
   const extra=(avg-usual)*inRange.length;tissueKg=extra/KCAL_PER_KG_TISSUE;
@@ -13631,7 +13753,7 @@ function dateRangeReport(range){
   if(Math.abs(kgToWeight(tissueKg,lifeWeightUnit()))>=0.05)headline=`up to ${formatSignedWeight(tissueKg)}`;
  }else if(avg!=null)lines.push("Log at least a week in the four weeks before to compare with your usual intake.");
  const beforeKg=meanKgBetween(addIsoDays(range.start,-7),addIsoDays(range.start,-1));
- const latest=[...weightEntries].filter(w=>!analyticsIsSyntheticWeightEntry(w)&&w.date>=range.start&&w.date<=addIsoDays(last,3)&&w.date<=now&&Number(w.kg)>0).sort((a,b)=>b.date.localeCompare(a.date))[0];
+ const latest=[...weightEntries].filter(w=>w.isSynthetic!==true&&w.syntheticType!=="linear_interpolation"&&w.date>=range.start&&w.date<=addIsoDays(last,3)&&w.date<=now&&Number(w.kg)>0).sort((a,b)=>b.date.localeCompare(a.date))[0];
  if(beforeKg!=null&&latest){
   const change=Number(latest.kg)-beforeKg;
   lines.push(`Scale: ${formatSignedWeight(change)} by ${formatShortDate(latest.date)}, compared with the week before.`);
@@ -13642,12 +13764,12 @@ function dateRangeReport(range){
  return {state:ended?"ended":"ongoing",lines,headline};
 }
 
-// The estimators treat estimated entries like weighed ones; say so when they matter.
+// The maintenance estimator treats estimated entries like weighed ones; say so when they matter.
 function renderMaintenanceEstimatedShare(start,end,rangeInvalid){
  const host=document.getElementById("analyticsMaintenanceEstimatedShare");if(!host)return;
  const share=rangeInvalid?null:estimatedCalorieShare(foods.filter(f=>(!start||f.date>=start)&&(!end||f.date<=end)));
  const show=share!=null&&share>=0.1;host.classList.toggle("hidden",!show);
- host.textContent=show?`About ${Math.round(share*100)}% of the calories in this date range were logged as estimates. The estimates use them like weighed entries, so allow a little more uncertainty.`:"";
+ host.textContent=show?`About ${Math.round(share*100)}% of the calories in this date range were logged as estimates. The estimate uses them like weighed entries, so allow a little more uncertainty.`:"";
 }
 let dateRangeEditingId=null;
 function renderDateRangesPanel(){
@@ -13691,7 +13813,7 @@ function deleteDateRange(){
  if(saveLifeContext(loadLifeContext().filter(row=>row.id!==id))){closeDateRangeForm();renderDateRangesPanel();showToast("Dates removed.")}
 }
 
-// 2.18.15 Zero-input weight context. Descriptive only; D1/D2 are unchanged.
+// 2.18.15 Zero-input weight context. Descriptive only; the maintenance estimate is unchanged.
 function dayIntakeTotals(date){
  const rows=foods.filter(f=>f.date===date);if(!rows.length)return null;
  const sum=key=>rows.reduce((n,f)=>n+(Number(f[key])||0),0);
@@ -13699,7 +13821,7 @@ function dayIntakeTotals(date){
  return {calories:sum("calories"),carbs:sum("carbs"),sodium,sodiumCoverage:nutrientCoverage(rows,"sodium")};
 }
 function weighInExplanation(){
- const sorted=[...weightEntries].filter(w=>!analyticsIsSyntheticWeightEntry(w)&&validIsoDate(w?.date)&&Number(w.kg)>0&&w.date<=today()).sort((a,b)=>a.date.localeCompare(b.date));
+ const sorted=[...weightEntries].filter(w=>w.isSynthetic!==true&&w.syntheticType!=="linear_interpolation"&&validIsoDate(w?.date)&&Number(w.kg)>0&&w.date<=today()).sort((a,b)=>a.date.localeCompare(b.date));
  if(sorted.length<2)return null;
  const latest=sorted[sorted.length-1],previous=sorted[sorted.length-2];
  if(dayDifference(previous.date,latest.date)>10)return null;
@@ -13739,7 +13861,7 @@ function cyclePhaseMatchedWeights(){
   const from=addIsoDays(start,CYCLE_MATCHED_FIRST_DAY-1);let to=addIsoDays(start,CYCLE_MATCHED_LAST_DAY-1);
   if(starts[i+1]&&starts[i+1]<=to)to=addIsoDays(starts[i+1],-1);
   if(from>today()||to<from)return;
-  const rows=weightEntries.filter(w=>!analyticsIsSyntheticWeightEntry(w)&&w.date>=from&&w.date<=to&&Number(w.kg)>0);
+  const rows=weightEntries.filter(w=>w.isSynthetic!==true&&w.syntheticType!=="linear_interpolation"&&w.date>=from&&w.date<=to&&Number(w.kg)>0);
   if(rows.length)out.push({start,kg:rows.reduce((n,w)=>n+Number(w.kg),0)/rows.length,count:rows.length});
  });
  return out.slice(-6);

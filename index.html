@@ -1,18 +1,29 @@
 <!DOCTYPE html>
-<!-- APP_VERSION = "2.18.43"; isolated historical copy -->
+<!-- APP_VERSION = "2.18.57"; isolated offline historical copy -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#090e18">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
   <script>
+
 /* Isolated MacroTrack storage. This database is independent of the original app's macroTrackIsolatedStorage. */
 (function(){
   "use strict";
   window.MACROTRACK_ISOLATED_COPY = true;
+  const nativeFetch=window.fetch.bind(window);
+  window.fetch=function(input,init){
+    let target="";
+    try{const source=typeof input==="string"?input:(input&&typeof input.url==="string"?input.url:String(input));target=new URL(source,location.href);}
+    catch{return Promise.reject(new TypeError("Invalid request in isolated offline copy."));}
+    if(target.origin!==location.origin)return Promise.reject(new TypeError("Network access is disabled in this isolated offline copy."));
+    return nativeFetch(input,init);
+  };
   const DB_NAME = "MacroTrack-Isolated-Historical-20261209-v1";
   const STORE = "kv";
   const SEED_VERSION_KEY = "macrotrack_isolated_seed_version_v1";
+  const CURRENT_SEED_VERSION = "4";
   const values = new Map();
   let dbPromise;
   const openDb = () => {
@@ -57,7 +68,7 @@
       request.onsuccess=()=>resolve(request.result||[]);request.onerror=()=>reject(request.error);
     });
     for(const row of existing) if(row&&typeof row.key==="string"&&typeof row.value==="string") values.set(row.key,row.value);
-    if(values.get(SEED_VERSION_KEY)!=="2"){
+    if(values.get(SEED_VERSION_KEY)!==CURRENT_SEED_VERSION){
       const response=await fetch("./initial-data.json.gz",{cache:"no-store"});
       if(!response.ok) throw new Error("Historical seed data could not be loaded (HTTP "+response.status+").");
       if(typeof DecompressionStream!=="function") throw new Error("This browser does not support gzip decompression. Please use an up-to-date Safari or Chrome.");
@@ -66,34 +77,59 @@
       const seed=await decompressed.json();
       if(seed?.format!=="MacroTrack-isolated-seed"||seed?.schemaVersion!==1||!seed.storage||!Array.isArray(JSON.parse(seed.storage["macrotrack_food_v1"]||"null")))
         throw new Error("The imported historical data package failed its integrity check.");
-      const existingSeedVersion=values.get(SEED_VERSION_KEY);
-      const weightKey="macrotrack_weight_entries_v1";
-      if(existingSeedVersion==="1"){
-        // Upgrade an existing isolated installation additively: preserve the user's
-        // diary, settings and actual weigh-ins; append only missing synthetic bridge dates.
-        const existingRaw=values.get(weightKey)||"[]",seedRaw=seed.storage[weightKey]||"[]";
-        let existingWeights,seedWeights;
-        try{existingWeights=JSON.parse(existingRaw);seedWeights=JSON.parse(seedRaw)}catch{throw new Error("Existing or updated weight data could not be read safely.")}
-        if(!Array.isArray(existingWeights)||!Array.isArray(seedWeights))throw new Error("Weight data has an invalid format.");
+
+      const foodKey="macrotrack_food_v1",weightKey="macrotrack_weight_entries_v1",eventsKey="macrotrack_logging_quality_events_v1";
+      const parseRows=(key)=>{try{const value=JSON.parse(values.get(key)||"[]");return Array.isArray(value)?value:[]}catch{throw new Error("Existing "+key+" data could not be read safely.")}};
+      const existingFoods=parseRows(foodKey),existingWeights=parseRows(weightKey),existingEvents=parseRows(eventsKey);
+      const seedFoods=JSON.parse(seed.storage[foodKey]||"[]"),seedWeights=JSON.parse(seed.storage[weightKey]||"[]"),seedEvents=JSON.parse(seed.storage[eventsKey]||"[]");
+      if(!seedFoods.length||!seedWeights.length||!seedEvents.length)throw new Error("The bundled historical dataset is incomplete.");
+      const writes=[];
+      const setValue=(key,value)=>{const text=String(value);values.set(key,text);writes.push({key,value:text})};
+      const existingActualWeights=existingWeights.filter(row=>row?.isSynthetic!==true&&row?.syntheticType!=="linear_interpolation");
+      const historicalDiaryMissing=existingFoods.length===0&&existingActualWeights.length===0;
+
+      if(historicalDiaryMissing){
+        // Repair an empty or prematurely version-marked historical installation.
+        // An existing partial completeness log is retained and only missing dates
+        // are filled; user settings and other records are never replaced.
+        setValue(foodKey,seed.storage[foodKey]);
+        let mergedWeights=existingWeights.slice();
+        for(const actual of seedWeights.filter(row=>row?.isSynthetic!==true&&row?.syntheticType!=="linear_interpolation")){
+          const sameDate=mergedWeights.filter(row=>row?.date===actual.date);
+          if(sameDate.some(row=>row?.isSynthetic!==true&&row?.syntheticType!=="linear_interpolation"))continue;
+          mergedWeights=mergedWeights.filter(row=>!(row?.date===actual.date&&(row?.isSynthetic===true||row?.syntheticType==="linear_interpolation")));
+          mergedWeights.push(actual);
+        }
+        const occupiedWeightDates=new Set(mergedWeights.map(row=>row?.date).filter(Boolean));
+        for(const synthetic of seedWeights.filter(row=>row?.isSynthetic===true&&row?.syntheticType==="linear_interpolation")){
+          if(!synthetic?.date||occupiedWeightDates.has(synthetic.date))continue;
+          mergedWeights.push(synthetic);occupiedWeightDates.add(synthetic.date);
+        }
+        mergedWeights.sort((a,b)=>String(a.date||"").localeCompare(String(b.date||"")));
+        setValue(weightKey,JSON.stringify(mergedWeights));
+        const eventDates=new Set(existingEvents.map(row=>row?.date).filter(Boolean));
+        const mergedEvents=[...existingEvents,...seedEvents.filter(row=>row?.date&&!eventDates.has(row.date))];
+        setValue(eventsKey,JSON.stringify(mergedEvents));
+        for(const [key,value] of Object.entries(seed.storage)){
+          if([foodKey,weightKey,eventsKey,SEED_VERSION_KEY].includes(key)||values.has(key))continue;
+          setValue(key,value);
+        }
+      }else{
+        // A non-empty installation is authoritative. Preserve all user-edited
+        // data and append only missing, explicitly synthetic weight bridge dates.
         const occupiedDates=new Set(existingWeights.map(row=>row?.date).filter(Boolean));
         const existingIds=new Set(existingWeights.map(row=>row?.id).filter(Boolean));
         const additions=seedWeights.filter(row=>row?.isSynthetic===true&&row?.syntheticType==="linear_interpolation"&&row?.date&&!occupiedDates.has(row.date)&&(!row.id||!existingIds.has(row.id)));
-        const merged=[...existingWeights,...additions].sort((a,b)=>String(a.date||"").localeCompare(String(b.date||"")));
-        values.set(weightKey,JSON.stringify(merged));
-        values.set(SEED_VERSION_KEY,"2");
-        await transact("readwrite",store=>{store.put({key:weightKey,value:JSON.stringify(merged)});store.put({key:SEED_VERSION_KEY,value:"2"});});
-      }else{
-        // Fresh installs receive the full seed. Any already-existing user setting wins.
-        const writes=[];
-        for(const [key,value] of Object.entries(seed.storage)){
-          if(!values.has(key)){values.set(key,String(value));writes.push({key,value:String(value)});}
+        if(additions.length){
+          const merged=[...existingWeights,...additions].sort((a,b)=>String(a.date||"").localeCompare(String(b.date||"")));
+          setValue(weightKey,JSON.stringify(merged));
         }
-        if(!values.has(SEED_VERSION_KEY)){values.set(SEED_VERSION_KEY,"2");writes.push({key:SEED_VERSION_KEY,value:"2"});}
-        else if(values.get(SEED_VERSION_KEY)!=="2"){
-          values.set(SEED_VERSION_KEY,"2");writes.push({key:SEED_VERSION_KEY,value:"2"});
-        }
-        if(writes.length)await transact("readwrite",store=>{for(const row of writes)store.put(row);});
+        // Fill missing ancillary keys without replacing any existing settings.
+        for(const [key,value] of Object.entries(seed.storage))if(!values.has(key))setValue(key,value);
       }
+      if(!values.has("macrotrack_my_foods_v1"))setValue("macrotrack_my_foods_v1","[]");
+      setValue(SEED_VERSION_KEY,CURRENT_SEED_VERSION);
+      if(writes.length)await transact("readwrite",store=>{for(const row of writes)store.put(row);});
     }
     return true;
   })();
@@ -108,6 +144,7 @@
     if(document.body)show();else document.addEventListener("DOMContentLoaded",show,{once:true});
   });
 })();
+
 </script><script>
 (function(){try{
  var mode=window.macroTrackIsolatedStorage.getItem("macrotrack_appearance_mode_v1")||"dark";
@@ -127,8 +164,8 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="description" content="Private offline-first daily calorie and nutrition tracker.">
   <title>MacroTrack</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <link rel="stylesheet" href="./tailwind.css">
+  
   <style>
     html{background:var(--app-surface,#090e18);color-scheme:dark}
     html::before{content:"";position:fixed;top:0;left:0;right:0;height:calc(env(safe-area-inset-top,0px) + 1px);background:var(--app-surface,#090e18);pointer-events:none;z-index:54}
@@ -192,6 +229,8 @@
     .meal-field-label{display:block;font-size:12px;font-weight:650;color:var(--mt-muted);text-transform:uppercase;letter-spacing:.04em}
     .meal-name-field{width:100%;padding:4px 0 6px;border:0;border-bottom:2px solid var(--mt-line);border-radius:0;background:transparent;color:inherit;font-size:24px!important;font-weight:800;line-height:1.2;outline:none}
     .meal-name-field:focus{border-bottom-color:var(--mt-accent)}
+    /* A logged meal edits its own recipe copy; the description belongs to the saved recipe. */
+    .meal-entry-mode .meal-note-field{display:none}
     .meal-note-field{width:100%;margin-top:8px;padding:4px 0;border:0;background:transparent;color:var(--mt-muted);font-size:15px!important;outline:none}
     .meal-summary-card,.meal-editor-card{padding:14px 16px;border-radius:20px}
     .meal-summary-top{display:flex;align-items:flex-end;justify-content:space-between;gap:12px}
@@ -227,6 +266,8 @@
     .meal-ingredient-list:empty::before{content:"No ingredients yet. Add the foods that make up this meal.";display:block;padding:10px 0 4px;color:var(--mt-muted);font-size:13px;text-align:center}
     .meal-ingredient-row.ql-food-card{margin:0}
     .meal-ingredient-main{flex:1 1 auto;min-width:0;text-align:left;background:none;border:0;color:inherit;padding:0}
+    .meal-ingredient-title{align-items:baseline;gap:7px}
+    .meal-ingredient-amount{flex:0 0 auto;max-width:60%;overflow:hidden;padding:2px 8px;border-radius:8px;background:var(--mt-accent-soft,#2563eb26);color:var(--mt-accent-text,#93c5fd);font-size:14px;font-weight:750;line-height:1.3;white-space:nowrap;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
     .meal-ingredient-kcal{display:block;margin-top:3px;font-size:12px;color:var(--mt-muted);font-variant-numeric:tabular-nums}
     .meal-ingredient-kcal strong{color:inherit;font-weight:700}
     body:not([data-color-mode="light"]) .meal-ingredient-kcal strong{color:#e2e8f0}
@@ -361,7 +402,7 @@
     .home-today-value{margin:0;font-size:48px;font-weight:800;line-height:1;letter-spacing:-.025em;font-variant-numeric:tabular-nums}
     .home-today-value.is-updated{animation:analyticsValueChange .3s ease-out}
     .home-today-sub{margin:10px 0 0;font-size:15px;line-height:1.3;color:var(--mt-muted);font-variant-numeric:tabular-nums}
-    #calorieRemaining.is-over{color:#fb7185;font-weight:700}
+    #calorieRemaining.is-over{color:var(--mt-muted);font-weight:500}
     .home-macro-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-top:20px;padding-top:18px;border-top:1px solid var(--mt-line)}
     .home-macro{min-width:0}
     .home-macro-label{font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase}
@@ -409,6 +450,30 @@
     @keyframes homeDayStatusPop{0%{transform:scale(.9)}60%{transform:scale(1.06)}100%{transform:scale(1)}}
     .home-day-status-review{display:inline-flex;align-items:center;min-height:24px;padding:2px 9px;border:1px solid rgba(245,158,11,.4);border-radius:999px;background:transparent;color:#fcd34d;font-size:11px;font-weight:700;cursor:pointer;touch-action:manipulation}
     .home-day-status-review.is-hard{border-color:rgba(248,113,113,.45);color:#fca5a5}
+    .home-day-status-review[aria-expanded="true"]{background:rgba(245,158,11,.14)}
+    .home-day-status-wrap{position:relative}
+    .home-today-card:has(.home-day-status-wrap :active){transform:none}
+    .home-review-bubble{position:absolute;top:calc(100% + 8px);left:-6px;z-index:40;box-sizing:border-box;width:min(360px,calc(100vw - 48px));max-height:min(420px,55vh);overflow:auto;overscroll-behavior:contain;padding:12px 14px 6px;background:#253247;border:1px solid #40516b;border-radius:14px;color:#e2e8f0;font-size:13px;line-height:1.4;text-align:left;box-shadow:0 12px 28px #0009;cursor:auto}
+    .home-review-bubble-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:4px}
+    .home-review-bubble-head strong{font-size:14px}
+    .home-review-list{margin:0;padding:0;list-style:none}
+    .home-review-item{padding:10px 0;border-top:1px solid rgba(148,163,184,.2)}
+    .home-review-item:first-child{border-top:0}
+    .home-review-item-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+    .home-review-item-title{font-weight:700;color:#fcd34d}
+    .home-review-item.is-hard .home-review-item-title{color:#fca5a5}
+    .home-review-item.is-reviewed .home-review-item-title{color:inherit;opacity:.7}
+    .home-review-item-done{font-size:11px;color:#86efac;white-space:nowrap}
+    .home-review-item-note{margin:3px 0 0;font-size:12px;color:#cbd5e1}
+    .home-review-item-actions{display:flex;align-items:center;justify-content:flex-end;gap:14px;margin-top:8px}
+    .home-review-ack{min-height:32px;padding:4px 14px;border:1px solid rgba(245,158,11,.5);border-radius:999px;background:rgba(245,158,11,.14);color:#fcd34d;font-size:12px;font-weight:700;touch-action:manipulation}
+    .home-review-ack.is-undo{border-color:rgba(148,163,184,.35);background:transparent;color:#cbd5e1;font-weight:600}
+    .home-review-ack:focus-visible{outline:3px solid var(--mt-accent-text,#93c5fd);outline-offset:2px}
+    body[data-color-mode="light"] .home-review-bubble{background:#fff;color:#334155;border-color:#cbd5e1;box-shadow:0 12px 28px rgba(15,23,42,.18)}
+    body[data-color-mode="light"] .home-review-item-title,body[data-color-mode="light"] .home-review-ack{color:#b45309}
+    body[data-color-mode="light"] .home-review-item.is-hard .home-review-item-title{color:#b91c1c}
+    body[data-color-mode="light"] .home-review-item-note,body[data-color-mode="light"] .home-review-ack.is-undo{color:#475569}
+    body[data-color-mode="light"] .home-review-item-done{color:#15803d}
     body[data-color-mode="light"] .home-day-status-pill{--ds-bg:rgba(100,116,139,.1);--ds-border:rgba(100,116,139,.3);--ds-text:#475569;--ds-dot:#94a3b8}
     body[data-color-mode="light"] .home-day-status-pill[data-status="complete"]{--ds-bg:rgba(22,163,74,.1);--ds-border:rgba(22,163,74,.38);--ds-text:#15803d;--ds-dot:#16a34a}
     body[data-color-mode="light"] .home-day-status-pill[data-status="partial"]{--ds-bg:rgba(202,138,4,.12);--ds-border:rgba(202,138,4,.45);--ds-text:#a16207;--ds-dot:#eab308}
@@ -518,7 +583,9 @@
     .quick-log-sheet.is-searching :is(.quick-log-recent,.quick-log-add,.quick-log-library,.quick-log-track){display:none}
     .quick-log-recent-grid{display:grid;grid-template-rows:repeat(2,1fr);grid-auto-flow:column;grid-auto-columns:clamp(138px,40vw,172px);gap:10px;margin:0 -20px;padding:0 20px 4px;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;scrollbar-width:none;touch-action:pan-x pan-y;contain:paint}
     .quick-log-recent-grid::-webkit-scrollbar{display:none}
-    .quick-log-recent-grid>.quick-log-recent-card{min-width:0;min-height:0}
+    .quick-log-recent-grid>.quick-log-recent-item{position:relative;display:flex;min-width:0;min-height:0}
+    .quick-log-recent-item>.quick-log-recent-card{flex:1 1 auto;min-width:0;border:0}
+    .quick-log-recent-icons{flex:0 0 auto;display:flex;flex-direction:column;gap:6px}
     .quick-log-recent-card{display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0;padding:12px 12px 11px;border-radius:18px;background:var(--mt-inset);text-align:left;color:inherit;touch-action:manipulation;transition:transform .14s ease}
     .quick-log-recent-top{display:flex;align-items:flex-start;gap:8px;min-width:0}
     .quick-log-recent-top .quick-log-recent-name{flex:1 1 auto;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.2;min-height:2.4em}
@@ -562,7 +629,17 @@
     .meal-library-more .is-danger{color:#f87171}
     .food-library-tabs{position:relative;display:grid;grid-template-columns:1fr 1fr;gap:4px;margin:0 0 12px;padding:4px;border-radius:13px;background:var(--mt-inset,#1e293b)}
     .food-library-tab{min-height:38px;border-radius:10px;font-size:14px;font-weight:700;color:var(--mt-muted,#94a3b8)}
-    .food-library-tab[aria-selected="true"]{background:var(--mt-line);color:inherit;box-shadow:0 1px 3px rgba(0,0,0,.2)}
+    .food-library-tab[aria-selected="true"],.food-library-tab[aria-pressed="true"]{background:var(--mt-line);color:inherit;box-shadow:0 1px 3px rgba(0,0,0,.2)}
+    /* My foods star: a 44 px target; filled and amber when starred. */
+    .food-star-toggle{flex:0 0 auto;display:grid;place-items:center;width:44px;height:44px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--mt-muted,#94a3b8)}
+    .food-star-toggle svg{display:block;width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round}
+    .food-star-toggle[aria-pressed="true"]{color:#f5b301}
+    .food-star-toggle[aria-pressed="true"] svg{fill:currentColor}
+    .food-star-toggle:focus-visible{outline:3px solid var(--mt-accent);outline-offset:1px}
+    .my-food-row{align-items:center}
+    .my-food-open{cursor:pointer;border-radius:12px}
+    .my-food-open:focus-visible{outline:3px solid var(--mt-accent);outline-offset:2px}
+    .food-modal-header-actions{flex:0 0 auto;display:flex;align-items:center;gap:2px}
     .food-library-tab-count{margin-left:4px;font-size:12px;opacity:.75}
     .quick-log-recent-name{max-width:100%;overflow:hidden;font-size:16px;font-weight:650;white-space:nowrap;text-overflow:ellipsis}
     .quick-log-recent-kcal{max-width:100%;overflow:hidden;font-size:13px;color:var(--mt-muted);white-space:nowrap;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
@@ -1054,8 +1131,8 @@ body[data-color-mode="light"] .home-checkin-status svg{stroke:#16a34a}
     .analytics-metric-group .analytics-legend{margin-top:5px}
     .analytics-food-source-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;min-width:0}
     .analytics-food-source-head h3{white-space:nowrap}
-    .analytics-food-source-controls{display:flex;gap:6px;min-width:0}
-    .analytics-mini-select{appearance:none;-webkit-appearance:none;min-width:0;max-width:132px;height:30px;padding:0 24px 0 10px;border:1px solid var(--mt-line);border-radius:999px;background:var(--mt-accent-soft) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%2394a3b8' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 9px center/9px 6px;color:var(--mt-accent-text);font-size:12px;font-weight:650;text-overflow:ellipsis;cursor:pointer}
+    .analytics-food-source-controls{display:flex;gap:5px;min-width:0}
+    .analytics-mini-select{appearance:none;-webkit-appearance:none;min-width:0;max-width:112px;height:24px;padding:0 20px 0 8px;border:1px solid var(--mt-line);border-radius:999px;background:var(--mt-accent-soft) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%2394a3b8' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 7px center/8px 5px;color:var(--mt-accent-text);font-size:11px;font-weight:600;text-overflow:ellipsis;cursor:pointer}
     .analytics-mini-select:focus-visible{outline:2px solid var(--mt-accent);outline-offset:1px}
     .analytics-food-source-count{margin:8px 0 0;font-size:11px;color:var(--mt-muted)}
     .analytics-food-source-count:empty{display:none}
@@ -1085,6 +1162,19 @@ body[data-color-mode="light"] .home-checkin-status svg{stroke:#16a34a}
     .analytics-chart-expand-actions{display:flex;align-items:center;gap:8px}
     .analytics-chart-expand-hint{margin:0;padding:8px 15px 0;color:var(--mt-muted,#94a3b8);font-size:11.5px;line-height:1.35}
     .analytics-chart-expand-hint.hidden{display:none}
+    /* 2.18.50 one-line reading of the expanded chart; method and caveats sit behind its (i). */
+    .analytics-chart-expand-summary{flex:0 0 auto;display:flex;align-items:flex-start;gap:8px;margin:8px 15px 0;padding:8px 10px;border:1px solid #ffffff1f;border-radius:12px;background:#ffffff0a;font-size:13px;line-height:1.35}
+    .analytics-chart-expand-summary[hidden]{display:none!important}
+    .analytics-chart-summary-kind{flex:0 0 auto;margin-top:1px;padding:1px 7px;border-radius:999px;background:#60a5fa2e;color:#bfdbfe;font-size:10.5px;font-weight:700;letter-spacing:.02em;text-transform:uppercase;white-space:nowrap}
+    .analytics-chart-expand-summary[data-summary-kind="description"] .analytics-chart-summary-kind{background:#94a3b833;color:inherit}
+    .analytics-chart-summary-text{flex:1 1 auto;min-width:0;margin:0}
+    .analytics-chart-summary-tip{margin-left:auto}
+    .info-tip-popover>p+p{margin-top:7px}
+    body[data-color-mode="light"] .analytics-chart-expand-summary{background:#0000000a;border-color:#0000001a}
+    :where(body[data-profile-theme="pink"]) .analytics-chart-summary-kind{background:#f472b62e;color:#fbcfe8}
+    body[data-color-mode="light"] .analytics-chart-summary-kind{background:#dbeafe;color:#1e3a8a}
+    body[data-color-mode="light"][data-profile-theme="pink"] .analytics-chart-summary-kind{background:#fce7f3;color:#831843}
+    body[data-color-mode="light"] .analytics-chart-expand-summary[data-summary-kind="description"] .analytics-chart-summary-kind{background:#0000000f;color:inherit}
     /* 2.18.18 date-range selection on date-axis charts (inline and expanded). */
     svg.tracking-chart[data-range-start]{touch-action:pan-y pinch-zoom;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
     .analytics-chart-expand-content svg.tracking-chart[data-range-start]{touch-action:pan-y}
@@ -1199,8 +1289,12 @@ body[data-color-mode="light"] .home-checkin-status svg{stroke:#16a34a}
     .analytics-chart-expand-actions{flex:0 0 auto}
     .analytics-chart-expand-actions .analytics-range-reset:not(.hidden){display:inline-flex;align-items:center;margin:0;padding:8px 4px;font-size:14px}
     .analytics-range-reset svg{flex:0 0 auto}
-    .analytics-expand-button.analytics-chart-undo-zoom{color:var(--mt-accent-text,#93c5fd)}
-    body[data-color-mode="light"] .analytics-expand-button.analytics-chart-undo-zoom{color:var(--mt-accent,#2563eb)}
+    .analytics-range-history{display:inline-flex;align-items:center;gap:4px}
+    .analytics-range-history.hidden{display:none}
+    .analytics-expand-button.analytics-range-history-button{display:inline-grid;place-items:center;min-width:30px;padding-left:0;padding-right:0;color:var(--mt-accent-text,#93c5fd)}
+    .analytics-range-history-button svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+    .analytics-expand-button.analytics-range-history-button:disabled{opacity:.35;cursor:default}
+    body[data-color-mode="light"] .analytics-expand-button.analytics-range-history-button{color:var(--mt-accent,#2563eb)}
     body[data-color-mode="light"] .analytics-range-chip{border-color:color-mix(in srgb,var(--mt-accent,#4097f5) 28%,#cbd5e1)}
     body[data-color-mode="light"] .analytics-range-chip:not([aria-pressed="true"]){color:#475569}
     body[data-color-mode="light"] .analytics-range-chip[aria-pressed="true"]{color:#fff;border-color:var(--mt-accent,#4097f5);background:var(--mt-accent,#4097f5)}
@@ -1210,7 +1304,12 @@ body[data-color-mode="light"] .home-checkin-status svg{stroke:#16a34a}
     @media(prefers-reduced-motion:reduce){.analytics-range-track,.analytics-range-chip,.analytics-range-knob,.analytics-range-extra,.analytics-range-reset{transition:none!important}}
     .analytics-range-select-proxy{position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none}
     .analytics-range-meta-row{display:flex;align-items:center;gap:8px;margin-top:6px}
-    .analytics-range-meta-row .analytics-range-meta{flex:1 1 auto;min-width:0;margin-top:0}
+    .analytics-range-meta-row .analytics-range-meta{flex:0 0 auto;min-width:0;margin:0 0 0 auto}
+    .analytics-view-switches{display:flex;flex-wrap:wrap;align-items:center;gap:2px 12px;min-width:0}
+    /* Unit switch: on (blue, knob right) = pounds; off (grey, knob left) = kilograms. The active word is bright. */
+    .analytics-stat-switch.analytics-unit-switch[aria-checked]{color:#94a3b8}
+    .analytics-unit-switch[aria-checked="true"] .analytics-unit-word[data-unit="lb"],.analytics-unit-switch[aria-checked="false"] .analytics-unit-word[data-unit="kg"]{color:var(--mt-text,#e5e7eb)}
+    body[data-color-mode="light"] .analytics-unit-switch[aria-checked="true"] .analytics-unit-word[data-unit="lb"],body[data-color-mode="light"] .analytics-unit-switch[aria-checked="false"] .analytics-unit-word[data-unit="kg"]{color:#0f172a}
     .analytics-custom-dates-done{grid-column:1/-1;justify-self:end;min-height:34px;padding:6px 16px;border:1px solid var(--mt-line,#253247);border-radius:999px;background:transparent;color:var(--mt-accent-text,#93c5fd);font-size:13px;font-weight:700;touch-action:manipulation}
     body[data-color-mode="light"] .analytics-custom-dates-done{color:var(--mt-accent,#2563eb)}
     .analytics-range-meta{margin-top:6px;color:#94a3b8;font-size:12px;line-height:1.35}
@@ -1244,6 +1343,18 @@ body[data-color-mode="light"] .home-checkin-status svg{stroke:#16a34a}
     .analytics-sparkline svg{display:block;width:100%;height:20px;overflow:visible}
     .analytics-change-chip{flex:0 0 auto;padding:2px 6px;border-radius:999px;background:#64748b26;color:#cbd5e1;font-size:10.5px;font-weight:700;white-space:nowrap;font-variant-numeric:tabular-nums}
     body[data-color-mode="light"] .analytics-change-chip{color:#334155}
+    /* Change pills on Overview cards open a short explanation. The invisible ::after widens the tap
+       target so a near-miss opens the explanation instead of switching tabs. */
+    .analytics-overview-card .analytics-change-chip{position:relative;display:inline-flex;align-items:center;gap:4px;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+    .analytics-overview-card .analytics-change-chip::after{content:"";position:absolute;inset:-10px -6px -10px -4px}
+    .analytics-change-chip-i{display:inline-grid;place-items:center;width:11px;height:11px;border:1px solid currentColor;border-radius:50%;font-size:8px;font-style:normal;font-weight:800;line-height:1;opacity:.7}
+    .analytics-change-chip[aria-expanded="true"]{background:#64748b4d;outline:1.5px solid #94a3b8;outline-offset:0}
+    .analytics-change-chip:focus-visible{outline:2px solid var(--mt-accent-text,#93c5fd);outline-offset:1px}
+    .analytics-change-tip{z-index:2300}
+    .goal-projection-basis{display:block;margin-top:2px;font-size:11px;color:#94a3b8}
+    .analytics-change-tip strong{display:block;margin-bottom:3px}
+    .analytics-change-tip p{margin:0;font-size:12.5px;line-height:1.4}
+    .analytics-change-tip p+p{margin-top:5px;opacity:.8}
     [data-history-collapsed="true"]>:nth-child(n+6){display:none!important}
     .analytics-history-more{display:block;width:100%;min-height:40px;margin-top:8px;border:1px solid #34445c;border-radius:10px;background:transparent;color:inherit;font-size:13px;font-weight:700}
     body[data-color-mode="light"] .analytics-history-more{border-color:#cbd5e1}
@@ -1295,7 +1406,8 @@ body[data-color-mode="light"] .home-checkin-status svg{stroke:#16a34a}
     .analytics-arrange-chevron.is-down{transform:translateY(-2px) rotate(135deg)}
     .analytics-arrange-move:disabled{opacity:.25}
     .is-arranging > section.panel.is-dragging{transform:scale(1.02);box-shadow:0 10px 28px rgba(0,0,0,.35);position:relative;z-index:2;cursor:grabbing}
-    .tracking-estimate-meta:empty,.weight-moving-average-meta:empty{display:none}
+    .tracking-estimate-meta:empty,.weight-moving-average-meta:empty,#analyticsCycleEstimateMeta:empty{display:none}
+    #analyticsCycleEstimateControls:has(>:empty){display:none}
     .analytics-patterns-more{width:100%;min-height:40px;border-radius:12px;border:1px dashed var(--mt-line);background:transparent;color:var(--mt-muted);font-size:13px;font-weight:650}
     .analytics-energy-summary{margin:0 0 6px;font-size:13px;line-height:1.4;color:var(--mt-muted)}
     .analytics-energy-summary:empty{display:none}
@@ -1309,7 +1421,8 @@ body[data-color-mode="light"] .home-checkin-status svg{stroke:#16a34a}
     .goal-projection-summary{margin:0 0 6px;font-size:13px;line-height:1.4;color:var(--mt-muted)}
     .goal-projection-summary strong{color:inherit;font-weight:750;filter:brightness(1.6)}
     body[data-color-mode="light"] .goal-projection-summary strong{filter:none;color:#182338}
-    .goal-projection-chart{width:100%;height:auto}
+    .goal-projection-chart{width:100%;height:auto;touch-action:pan-y;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;cursor:crosshair}
+    .goal-projection-chart:focus-visible{outline:2px solid var(--mt-accent-text,#93c5fd);outline-offset:2px;border-radius:6px}
     .goal-weight-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
     .goal-weight-field{display:inline-flex;align-items:center;gap:6px;color:var(--mt-muted);font-size:14px}
     .goal-weight-field .field{width:96px;text-align:right}
@@ -1334,6 +1447,8 @@ body[data-color-mode="light"] .home-checkin-status svg{stroke:#16a34a}
     .analytics-pattern{display:grid;gap:3px;width:100%;padding:11px 12px;border-radius:14px;background:rgba(148,163,184,.08);text-align:left;color:inherit}
     .analytics-pattern-strength{justify-self:start;padding:2px 8px;border-radius:999px;background:rgba(96,165,250,.16);color:#93c5fd;font-size:11px;font-weight:700}
     .analytics-pattern-strength.is-strong{background:rgba(52,211,153,.16);color:#6ee7b7}
+    .analytics-pattern-tags{display:flex;gap:6px;align-items:center}
+    .analytics-pattern-new{padding:2px 8px;border-radius:999px;background:rgba(251,191,36,.16);color:#fcd34d;font-size:11px;font-weight:700}
     .settings-modal-header{position:sticky;top:0;flex-wrap:wrap;row-gap:10px;z-index:30}
     .settings-jump-nav{flex:1 0 100%;display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;margin:0 -18px 0 -4px;padding:0 18px 0 4px}
     .settings-jump-nav::-webkit-scrollbar{display:none}
@@ -1383,56 +1498,30 @@ body[data-color-mode="light"] .home-checkin-status svg{stroke:#16a34a}
     .analytics-overview-add{padding:7px 11px;border:1px solid var(--mt-line);border-radius:999px;background:var(--mt-inset);color:inherit;font-size:13px;font-weight:650;cursor:pointer}
     .analytics-overview-reset{justify-self:start;padding:4px 0;border:0;background:none;color:var(--mt-muted);font-size:12px;font-weight:650;text-decoration:underline;cursor:pointer}
     .analytics-maintenance-header{display:flex;flex-direction:column;gap:4px;margin-bottom:12px;min-width:0}
+.analytics-maintenance-header .analytics-note-title{padding-right:8px}
     .analytics-maintenance-intro{color:#94a3b8;font-size:13px;line-height:1.45}
     .analytics-maintenance-header .analytics-maintenance-period{align-self:flex-start;margin-top:2px;padding:3px 9px;border:1px solid #34445c;border-radius:999px;text-align:left}
-    .analytics-maintenance-what{margin-top:4px;color:#94a3b8;font-size:12px;line-height:1.4}
     .analytics-maintenance-message{margin-top:8px;font-size:12.5px;line-height:1.45;color:#cbd5e1;overflow-wrap:anywhere}
-    .analytics-maintenance-more{margin-top:8px;min-width:0}
-    .analytics-maintenance-more>summary{display:inline-flex;align-items:center;min-height:32px;cursor:pointer;color:#94a3b8;font-size:12px;font-weight:700}
-    .analytics-maintenance-data{margin-top:14px}
-    .analytics-maintenance-data>.analytics-maintenance-support-grid{padding:0 10px 4px}
-    .analytics-maintenance-row{display:flex;flex-direction:column;gap:2px;min-width:0;padding:10px 0;border-top:1px solid #34445c}
-    .analytics-maintenance-row:first-child{border-top:0}
-    .analytics-maintenance-row .analytics-maintenance-stat-label{text-transform:none;letter-spacing:0;font-size:13px;color:inherit;font-weight:700}
-    .analytics-maintenance-row .value{font-size:15px;font-weight:700;line-height:1.3;white-space:normal;overflow-wrap:anywhere}
     body[data-color-mode="light"] .analytics-maintenance-message{color:#334155}
-    body[data-color-mode="light"] .analytics-maintenance-row,body[data-color-mode="light"] .analytics-maintenance-header .analytics-maintenance-period{border-color:#d6e2f1}
-    .analytics-maintenance-estimate-grid{display:grid;grid-template-columns:1fr;gap:8px}
-    .analytics-maintenance-estimate{min-width:0;padding:10px}
-    .analytics-maintenance-heading{display:flex;align-items:flex-start;gap:6px;min-width:0;font-size:11px;font-weight:750;line-height:1.3}
-    .analytics-maintenance-heading span:first-child{min-width:0;overflow-wrap:anywhere}
+    body[data-color-mode="light"] .analytics-maintenance-header .analytics-maintenance-period{border-color:#d6e2f1}
     .analytics-maintenance-value{margin-top:8px;font-size:21px;font-weight:800;line-height:1.2;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
     .analytics-maintenance-state{display:inline-flex;align-items:center;min-height:23px;margin-top:7px;padding:3px 7px;border:1px solid #475569;border-radius:999px;color:#cbd5e1;font-size:9px;font-weight:700;line-height:1.2}
     .analytics-maintenance-meta{margin-top:6px;color:#94a3b8;font-size:10px;line-height:1.4;overflow-wrap:anywhere}
-    .analytics-maintenance-caveat{margin-top:8px;padding-top:7px;border-top:1px solid #34445c;color:#cbd5e1;font-size:10px;line-height:1.4;overflow-wrap:anywhere}
-    .analytics-maintenance-support-grid{display:block;margin-top:4px}
-    .analytics-maintenance-support-grid .tracking-stat{padding:8px}
-    .analytics-maintenance-support-grid .value{font-size:15px;white-space:normal;overflow-wrap:anywhere;line-height:1.25;margin-top:4px}
-    .analytics-maintenance-stat-label{display:flex;align-items:center;gap:5px;min-width:0;color:#94a3b8;font-size:9px;font-weight:700;line-height:1.25;text-transform:uppercase;letter-spacing:.025em}
     .analytics-maintenance-info>summary{width:32px;height:32px;flex:0 0 32px;font-size:13px}
     .analytics-maintenance-period{font-size:10px;color:#94a3b8;line-height:1.4;text-align:right;overflow-wrap:anywhere}
     .analytics-maintenance-link{display:inline-flex;align-items:center;min-height:34px;margin-top:8px;padding:6px 9px;border:1px solid #34445c;border-radius:9px;color:#93c5fd;font-size:10px;font-weight:700}
     body[data-profile-theme="pink"] .analytics-maintenance-link{color:#f9a8d4;border-color:#71304f}
     body[data-color-mode="light"] .analytics-maintenance-state{color:#334155;border-color:#cbd5e1}
-    body[data-color-mode="light"] .analytics-maintenance-caveat{color:#475569;border-color:#d6e2f1}
     body[data-color-mode="light"] .analytics-maintenance-link{color:#2563eb;border-color:#cbd5e1}
-    .analytics-maintenance-unused{margin-top:9px;border:1px solid #34445c;border-radius:12px;min-width:0}
-    .analytics-maintenance-unused>summary{display:flex;align-items:center;gap:8px;min-height:44px;padding:8px 10px;cursor:pointer;list-style:none;font-size:12px;font-weight:700}
-    .analytics-maintenance-unused>summary::-webkit-details-marker{display:none}
-    .analytics-maintenance-unused>summary>span:first-child{min-width:0;flex:1 1 auto;overflow-wrap:anywhere}
-    .analytics-maintenance-unused>summary:after{content:"＋";flex:0 0 auto;color:#94a3b8;font-size:16px;line-height:1}
-    .analytics-maintenance-unused[open]>summary:after{content:"−"}
-    .analytics-maintenance-unused-count{flex:0 0 auto;color:#94a3b8;font-size:10px;font-weight:600}
-    .analytics-maintenance-unused-body{padding:0 10px 10px;min-width:0}
-    .analytics-maintenance-unused-list{display:grid;gap:6px;margin-top:8px;min-width:0}
-    .analytics-maintenance-unused-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;padding:6px 8px;border:1px solid #34445c;border-radius:9px}
-    .analytics-maintenance-unused-row>div{min-width:0}
-    .analytics-maintenance-unused-date{font-size:11px;font-weight:700;overflow-wrap:anywhere}
-    .analytics-maintenance-unused-reasons{color:#94a3b8;font-size:10px;line-height:1.35;overflow-wrap:anywhere}
-    .analytics-maintenance-unused-row .analytics-maintenance-link{flex:0 0 auto;margin-top:0}
-    body[data-color-mode="light"] .analytics-maintenance-unused,body[data-color-mode="light"] .analytics-maintenance-unused-row{border-color:#cbd5e1}
-    @media(max-width:359px){.analytics-maintenance-estimate-grid{grid-template-columns:1fr}.analytics-maintenance-value{font-size:20px}}
-    @media(min-width:520px){.analytics-maintenance-estimate-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+    @media(max-width:359px){.analytics-maintenance-value{font-size:20px}}
+    .analytics-maintenance-needs{margin:8px 0 0;padding-left:18px;list-style:disc;color:#cbd5e1;font-size:12.5px;line-height:1.5}
+    .analytics-maintenance-needs li{overflow-wrap:anywhere}
+    body[data-color-mode="light"] .analytics-maintenance-needs{color:#334155}
+    .analytics-maintenance-history{margin-top:12px}
+    .analytics-maintenance-history-svg{display:block;width:100%;height:auto;overflow:visible}
+    .analytics-maintenance-history-svg text{fill:#94a3b8;font-size:9px}
+    .analytics-maintenance-history-band{fill:var(--mt-accent,#3b82f6);opacity:.18}
+    .analytics-maintenance-history-line{stroke:var(--mt-accent,#3b82f6);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
     .cycle-period-comparison-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
     .cycle-period-comparison-grid .meta{font-size:12px;line-height:1.35;color:var(--mt-muted)}
     .weight-range-summary-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
@@ -1496,6 +1585,7 @@ body[data-color-mode="light"] .home-checkin-status svg{stroke:#16a34a}
     .tracking-phase-card .phase-value{font-size:14px;font-weight:700;margin-top:3px}
     .tracking-chart text{fill:#94a3b8;font-size:11px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
     #toast{position:fixed;top:calc(10px + env(safe-area-inset-top,0px));left:50%;z-index:2100;display:flex;align-items:flex-start;gap:9px;box-sizing:border-box;width:max-content;max-width:min(380px,calc(100vw - 32px));padding:10px 14px;border-radius:16px;background:#1e293bf2;border:1px solid #334155;color:#f1f5f9;font-size:13.5px;font-weight:550;line-height:1.35;white-space:normal;overflow-wrap:anywhere;text-align:left;box-shadow:0 10px 30px #0007;-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);transform:translate(-50%,0);opacity:1;transition:opacity .2s ease,transform .24s cubic-bezier(.2,.9,.3,1);cursor:pointer;pointer-events:auto}
+    #toast .toast-action{flex:0 0 auto;margin:-6px -6px -6px 4px;min-height:32px;padding:0 12px;border-radius:12px;border:0;background:transparent;color:var(--mt-accent);font-weight:700;font-size:inherit}
     #toast::before{content:"";flex:0 0 auto;width:7px;height:7px;margin-top:6px;border-radius:50%;background:var(--mt-accent)}
     #toast.hidden{display:flex!important;opacity:0;transform:translate(-50%,-14px);pointer-events:none;visibility:hidden;transition:opacity .18s ease,transform .2s ease,visibility 0s linear .2s}
     body[data-color-mode="light"] #toast{background:#fffffff2;border-color:#e2e8f0;color:#1e293b;box-shadow:0 10px 28px #0f172a24}
@@ -2303,6 +2393,10 @@ body[data-color-mode="light"] .home-checkin-status svg{stroke:#16a34a}
     .logging-quality-field{display:flex;min-width:0;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)}
     .logging-quality-select{width:100%;min-width:0;min-height:36px;padding:6px 26px 6px 8px;font-size:12px}
     .logging-quality-note{font-size:11px;line-height:1.4;color:var(--muted)}
+    .logging-quality-field-label{display:flex;align-items:center;gap:4px;min-height:22px}
+    .logging-quality-legend{display:flex;flex-direction:column;gap:3px;margin:0;padding:0;list-style:none;font-size:12px;line-height:1.35;color:var(--muted)}
+    .logging-quality-legend strong{color:var(--text,inherit);font-weight:650}
+    .logging-quality-decision-note{padding-top:7px;border-top:1px solid rgba(148,163,184,.18);font-size:12px}
     .logging-quality-review{border-top:1px solid rgba(148,163,184,.18);padding-top:7px}
     .logging-quality-review>summary{cursor:pointer;font-size:11px;font-weight:650;list-style:none}
     .logging-quality-review>summary::-webkit-details-marker{display:none}
@@ -2649,27 +2743,15 @@ body[data-color-mode="light"]:where([data-profile-theme="pink"]) .analytics-rang
 :where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-range-viz-key,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-range-viz-key{color:#b399a8}
 :where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-intro,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-intro{color:#b399a8}
 :where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-header .analytics-maintenance-period,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-header .analytics-maintenance-period{border:1px solid #563a4a}
-:where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-what,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-what{color:#b399a8}
 :where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-message,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-message{color:#deced7}
-:where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-more>summary,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-more>summary{color:#b399a8}
-:where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-row,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-row{border-top:1px solid #563a4a}
 body[data-color-mode="light"]:where([data-profile-theme="pink"]) .analytics-maintenance-message{color:#503846}
-body[data-color-mode="light"]:where([data-profile-theme="pink"]) .analytics-maintenance-row,body[data-color-mode="light"]:where([data-profile-theme="pink"]) .analytics-maintenance-header .analytics-maintenance-period{border-color:#ecdbe5}
+body[data-color-mode="light"]:where([data-profile-theme="pink"]) .analytics-maintenance-header .analytics-maintenance-period{border-color:#ecdbe5}
 :where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-state,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-state{border:1px solid #644c5a;color:#deced7}
 :where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-meta,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-meta{color:#b399a8}
-:where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-caveat,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-caveat{border-top:1px solid #563a4a;color:#deced7}
-:where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-stat-label,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-stat-label{color:#b399a8}
 :where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-period,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-period{color:#b399a8}
 :where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-link,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-link{border:1px solid #563a4a;color:#f59bc8}
 body[data-color-mode="light"]:where([data-profile-theme="pink"]) .analytics-maintenance-state{color:#503846;border-color:#deced7}
-body[data-color-mode="light"]:where([data-profile-theme="pink"]) .analytics-maintenance-caveat{color:#644c5a;border-color:#ecdbe5}
 body[data-color-mode="light"]:where([data-profile-theme="pink"]) .analytics-maintenance-link{color:#e82888;border-color:#deced7}
-:where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-unused,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-unused{border:1px solid #563a4a}
-:where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-unused>summary:after,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-unused>summary:after{color:#b399a8}
-:where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-unused-count,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-unused-count{color:#b399a8}
-:where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-unused-row,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-unused-row{border:1px solid #563a4a}
-:where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-maintenance-unused-reasons,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-maintenance-unused-reasons{color:#b399a8}
-body[data-color-mode="light"]:where([data-profile-theme="pink"]) .analytics-maintenance-unused,body[data-color-mode="light"]:where([data-profile-theme="pink"]) .analytics-maintenance-unused-row{border-color:#deced7}
 :where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .weight-moving-average-meta,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .weight-moving-average-meta{color:#b399a8}
 :where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-overview-card .label,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-overview-card .label{color:#b399a8}
 :where(body[data-profile-theme="pink"]:not([data-color-mode="light"])) .analytics-overview-card .meta,:where(body[data-color-mode="light"][data-profile-theme="pink"]) .analytics-overview-card .meta{color:#b399a8}
@@ -2971,9 +3053,8 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
       <button id="homeSearchFoodsButton" type="button" class="home-library-link" onclick="openQuickLogSearch(this)" aria-label="Search foods"><span class="home-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m15.5 15.5 5 5"/></svg></span><span class="home-library-title">Search foods</span></button>
       <button id="homeScanLabelButton" type="button" class="home-library-link" onclick="runHomeAction('scanLabel')" aria-label="Scan a nutrition label"><span class="home-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><path d="M7 12h10"/></svg></span><span class="home-library-title">Scan label</span></button>
       <button id="homeQuickAddButton" type="button" class="home-library-link" onclick="runHomeAction('quickAdd')" aria-label="Quick add a food manually"><span class="home-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 8v8M8 12h8"/></svg></span><span class="home-library-title">Quick add</span></button>
-      <button id="homeSavedFoodsButton" type="button" class="home-library-link" onclick="openSavedFoodLibrary()" aria-label="Open saved foods library"><span class="home-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 4h12a1 1 0 0 1 1 1v15l-7-4-7 4V5a1 1 0 0 1 1-1Z"/></svg></span><span class="home-library-title">Saved</span><span class="home-library-meta" id="savedFoodCount">0</span></button>
+      <button id="homeMyFoodsButton" type="button" class="home-library-link" onclick="openMyFoodsScreen()" aria-label="Open My foods"><span class="home-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 4h12a1 1 0 0 1 1 1v15l-7-4-7 4V5a1 1 0 0 1 1-1Z"/></svg></span><span class="home-library-title">My foods</span><span class="home-library-meta" id="myFoodsCount">0</span></button>
       <button id="homeMealsButton" type="button" class="home-library-link" onclick="openMealsScreen()" aria-label="Open meals library"><span class="home-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M7 3v8M5 3v5a2 2 0 0 0 4 0V3M7 11v10M16.5 21V3c-2 1.2-3 3.6-3 7v4h3"/></svg></span><span class="home-library-title">My meals</span><span class="home-library-meta" id="mealCount">0</span></button>
-      <button id="homeBrowseFoodsButton" type="button" class="home-library-link" onclick="runHomeAction('browseFoods')" aria-label="Browse all foods"><span class="home-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg></span><span class="home-library-title">Browse all</span><span class="home-library-meta" aria-hidden="true">›</span></button>
     </div>
   </section>
   <div id="appVersionFooter" class="text-center muted pb-6" style="font-size:10px;line-height:1.2" aria-live="polite"></div>
@@ -3009,7 +3090,7 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
           <button id="onlineSearchButton" type="button" onclick="searchGeminiFoods('main')" class="primary quick-log-search-button"><span aria-hidden="true">✧</span> Search</button>
         </div>
         <div class="quick-log-search-meta">
-          <span class="flex items-center gap-1">Saved, recent and online foods
+          <span class="flex items-center gap-1">My foods and online foods
             <details class="info-tip">
             <summary aria-label="AI food search information" title="Information">i</summary>
             <div class="info-tip-popover">Enter a food or product, then press Enter or Search. Generic ingredients use a direct USDA FoodData Central lookup; Search wider is optional when no suitable match is found. The search market follows this device's current internet location. Review the sources and values before logging.</div>
@@ -3052,12 +3133,12 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
       <section id="quickLogLibrary" class="quick-log-section quick-log-library" aria-labelledby="quickLogLibraryTitle">
         <h3 id="quickLogLibraryTitle" class="quick-log-section-title">Your foods</h3>
         <div class="quick-log-segment" role="tablist" aria-label="Library">
-          <button type="button" id="quickLogSavedTab" class="quick-log-segment-button" role="tab" aria-selected="true" aria-controls="quickLogSavedPanel" onclick="setQuickLogLibraryTab('saved')">Saved foods <span id="quickLogSavedTabCount" class="quick-log-tab-count"></span></button>
+          <button type="button" id="quickLogSavedTab" class="quick-log-segment-button" role="tab" aria-selected="true" aria-controls="quickLogSavedPanel" onclick="setQuickLogLibraryTab('saved')">Starred <span id="quickLogSavedTabCount" class="quick-log-tab-count"></span></button>
           <button type="button" id="quickLogMealsTab" class="quick-log-segment-button" role="tab" aria-selected="false" aria-controls="quickLogMealsPanel" tabindex="-1" onclick="setQuickLogLibraryTab('meals')">Meals <span id="quickLogMealsTabCount" class="quick-log-tab-count"></span></button>
         </div>
         <div id="quickLogSavedPanel" role="tabpanel" aria-labelledby="quickLogSavedTab">
-          <div id="savedFoodList" class="text-sm muted saved-food-home-scroll" role="region" aria-label="Saved foods" tabindex="0">No saved foods yet.</div>
-          <button type="button" class="quick-log-more" onclick="closeQuickLog({restoreFocus:false});openSavedFoodLibrary()">Manage saved foods ›</button>
+          <div id="savedFoodList" class="text-sm muted saved-food-home-scroll" role="region" aria-label="Starred foods" tabindex="0">Tap ☆ on a food to keep it here.</div>
+          <button type="button" class="quick-log-more" onclick="closeQuickLog({restoreFocus:false});openMyFoodsScreen()">All my foods ›</button>
         </div>
         <div id="quickLogMealsPanel" role="tabpanel" aria-labelledby="quickLogMealsTab" hidden>
           <div class="meal-preview-scroll" aria-label="Saved meals" tabindex="0">
@@ -3122,7 +3203,7 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
   <div class="detail-header">
     <button type="button" onclick="closeMealEditor()" class="secondary rounded-full w-12 h-12 text-2xl" aria-label="Back to meals">‹</button>
     <h2 class="text-center text-lg font-bold" id="mealEditorTitle">New meal</h2>
-    <button type="button" id="mealHeaderSaveButton" class="meal-header-save" onclick="saveMealDraft()">Save</button>
+    <button type="button" id="mealHeaderSaveButton" class="meal-header-save" onclick="mealEditorHeaderSave()">Save</button>
   </div>
   <div class="detail-body meal-editor-body">
     <div class="max-w-xl mx-auto space-y-3">
@@ -3178,14 +3259,14 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
   </div>
   <div class="meal-editor-footer">
     <div class="meal-eat-row">
-      <label for="mealAmountEatenInput" class="meal-eat-label">Log</label>
+      <label for="mealAmountEatenInput" id="mealAmountEatenLabel" class="meal-eat-label">Log</label>
       <div class="meal-stepper meal-stepper-small"><button type="button" onclick="stepMealAmount(-1)" aria-label="Less">−</button><input id="mealAmountEatenInput" type="number" min="0.1" max="10000" step="0.1" value="1" inputmode="decimal" oninput="updateMealAmountPreview()"><button type="button" onclick="stepMealAmount(1)" aria-label="More">+</button></div>
       <div class="meal-unit-seg" role="group" aria-label="Log unit"><button type="button" id="mealUnitServing" aria-pressed="true" onclick="setMealLogUnit('serving')">srv</button><button type="button" id="mealUnitGram" aria-pressed="false" onclick="setMealLogUnit('gram')">g</button></div>
       <p id="mealAmountPreview" class="meal-eat-preview">1 serving · 0 kcal</p>
     </div>
     <div class="meal-footer-actions">
-      <button type="button" id="mealSaveOnlyButton" class="secondary" onclick="saveMealDraft()">Save to My meals</button>
-      <button type="button" id="mealSaveLogButton" class="primary" onclick="saveMealAndLog()">Save &amp; log today</button>
+      <button type="button" id="mealSaveOnlyButton" class="secondary" onclick="mealEditorSecondaryAction()">Save to My meals</button>
+      <button type="button" id="mealSaveLogButton" class="primary" onclick="mealEditorPrimaryAction()">Save &amp; log today</button>
     </div>
   </div>
 </div>
@@ -3214,7 +3295,7 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
 
 <div id="mealIngredientPicker" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="mealIngredientPickerTitle">
   <div class="modal-content meal-ingredient-picker-content">
-    <div class="meal-ingredient-picker-header flex items-center justify-between gap-3"><div class="flex items-center gap-2"><h2 id="mealIngredientPickerTitle" class="text-lg font-bold">Add ingredients</h2><details class="info-tip info-tip-centered"><summary aria-label="Ingredient search information" title="Information">i</summary><div class="info-tip-popover">Saved foods appear as you type. Press Enter or Search to research an ingredient with Cloudflare AI using this device’s food market.</div></details></div><button type="button" onclick="closeMealIngredientPicker()" class="muted text-2xl px-2" aria-label="Close">×</button></div>
+    <div class="meal-ingredient-picker-header flex items-center justify-between gap-3"><div class="flex items-center gap-2"><h2 id="mealIngredientPickerTitle" class="text-lg font-bold">Add ingredients</h2><details class="info-tip info-tip-centered"><summary aria-label="Ingredient search information" title="Information">i</summary><div class="info-tip-popover">My foods appear as you type. Press Enter or Search to research an ingredient with Cloudflare AI using this device’s food market.</div></details></div><button type="button" onclick="closeMealIngredientPicker()" class="muted text-2xl px-2" aria-label="Close">×</button></div>
     <div class="flex gap-2 mt-3 meal-ingredient-picker-search-row">
       <div class="search-input-wrap">
         <input id="mealIngredientSearch" class="field meal-ingredient-picker-search" type="search" autocomplete="off" placeholder="Filter your foods, or search online" oninput="renderMealIngredientPicker();clearStaleMealGeminiResults()" onkeydown="if(event.key==='Enter'){event.preventDefault();searchGeminiFoods('meal')}">
@@ -3283,7 +3364,7 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
         <div class="date-field-cell"><label class="compact-label" for="analyticsEndDate">To</label><input id="analyticsEndDate" type="date" class="field" onchange="handleAnalyticsCustomDateChange()"></div>
         <button id="analyticsCustomDatesDone" type="button" class="analytics-custom-dates-done" onclick="finishAnalyticsCustomDates()">Done</button>
       </div>
-      <div class="analytics-range-meta-row"><p class="analytics-range-meta"><span id="analyticsProfileContext" hidden>Showing this device's data</span><span id="analyticsRangeSummary">Showing all recorded data.</span> <button id="analyticsRangeResetZoom" type="button" class="analytics-range-reset hidden" onclick="resetAnalyticsChartRangeZoom()" aria-label="Undo zoom: return to the date range before zooming">Undo zoom</button></p></div>
+      <div class="analytics-range-meta-row"><div id="analyticsViewSwitches" class="analytics-view-switches" role="group" aria-label="How Analytics counts days"><span id="analyticsProfileContext" hidden>Showing this device's data</span><button id="analyticsMedianToggle" type="button" class="analytics-stat-switch" role="switch" aria-checked="false" aria-label="Show medians instead of averages" onclick="setAnalyticsMedian(!analyticsUseMedian)"><span class="analytics-stat-switch-track" aria-hidden="true"></span>Median</button><button id="analyticsCompleteDaysToggle" type="button" class="analytics-stat-switch" role="switch" aria-checked="false" aria-label="Use only days marked Complete instead of all logged days" onclick="setAnalyticsCompleteDaysOnly(!analyticsCompleteDaysOnly)"><span class="analytics-stat-switch-track" aria-hidden="true"></span>Complete days only</button><button id="analyticsUnitToggle" type="button" class="analytics-stat-switch analytics-unit-switch" role="switch" aria-checked="true" aria-label="Show weights in pounds (off shows kilograms)" onclick="setWeightChartUnit(this.getAttribute('aria-checked')==='true'?'kg':'lb')"><span class="analytics-unit-word" data-unit="kg">kg</span><span class="analytics-stat-switch-track" aria-hidden="true"></span><span class="analytics-unit-word" data-unit="lb">lb</span></button><details class="info-tip analytics-view-switches-tip"><summary aria-label="How these switches work" title="Information">i</summary><div class="info-tip-popover">These switches apply to every Analytics tab. Median shows the middle day instead of the average, so one unusual day moves it less. Complete days only uses food from days you marked Complete; otherwise every day with food counts. Today's food and steps count once you mark today Complete, so a half-logged morning doesn't pull numbers down; until then Analytics uses the days before. lb/kg sets the weight unit. Exceptions: the maintenance estimate keeps its own day rules, and Detected patterns and the calories-vs-weight break-even keep their statistical methods but use the same days.</div></details></div><p class="analytics-range-meta"><button id="analyticsRangeResetZoom" type="button" class="analytics-range-reset hidden" onclick="stepBackAnalyticsChartRangeZoom()" aria-label="Undo zoom: back to the previous date range">Undo zoom</button></p></div>
     </section>
     <div id="analyticsTabList" class="analytics-tabs" role="tablist" aria-label="Analytics sections" data-visible-tabs="4">
       <button id="analyticsOverviewTabButton" type="button" role="tab" class="analytics-tab-button active" aria-selected="true" aria-controls="analyticsOverviewTab" tabindex="0" onclick="setAnalyticsTab('overview')" onkeydown="handleAnalyticsTabKeydown(event)">Overview</button>
@@ -3295,13 +3376,18 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
 </div>
     <div id="analyticsOverviewTab" class="analytics-tab-panel" role="tabpanel" aria-labelledby="analyticsOverviewTabButton">
       <section class="panel p-4 mb-4" aria-label="Date-range overview">
-        <div class="flex items-center justify-between gap-2 mb-3"><span class="analytics-overview-head-left"><h3 class="font-semibold">Overview</h3><button id="analyticsOverviewMedianToggle" type="button" class="analytics-stat-switch" role="switch" aria-checked="false" aria-label="Show medians instead of averages" onclick="setAnalyticsOverviewMedian(!analyticsOverviewUseMedian)"><span class="analytics-stat-switch-track" aria-hidden="true"></span>Median</button></span><span class="analytics-overview-head-right"><span id="analyticsOverviewCurrentRange" class="text-xs muted text-right"></span><button id="analyticsOverviewEditButton" type="button" class="analytics-overview-edit" onclick="toggleAnalyticsOverviewEditing()" aria-pressed="false">Edit</button></span></div>
+        <div class="flex items-center justify-between gap-2 mb-3"><span class="analytics-overview-head-left"><h3 class="font-semibold">Overview</h3></span><span class="analytics-overview-head-right"><span id="analyticsOverviewCurrentRange" class="text-xs muted text-right"></span><button id="analyticsOverviewEditButton" type="button" class="analytics-overview-edit" onclick="toggleAnalyticsOverviewEditing()" aria-pressed="false">Edit</button></span></div>
         <div class="analytics-overview-grid" onkeydown="analyticsOverviewGridKeydown(event)">
           <div class="analytics-overview-slot" data-overview-card="calories">
           <button id="analyticsOverviewCaloriesCard" type="button" class="tracking-stat analytics-overview-card analytics-overview-action" data-analytics-destination="nutrition" onclick="openAnalyticsOverviewDestination('nutrition')" aria-label="Open Nutrition analytics from average calories">
             <span class="label">Average calories</span><span class="value" id="analyticsOverviewCaloriesValue" data-analytics-value-key="overview-calories">—</span><span class="analytics-card-trend"><span class="analytics-sparkline" id="analyticsOverviewCaloriesSpark" aria-hidden="true"></span><span class="analytics-change-chip hidden" id="analyticsOverviewCaloriesChange"></span></span><span class="meta" id="analyticsOverviewCaloriesMeta">Per food-logged day</span><span class="analytics-overview-card-action">View Nutrition →</span>
           </button>
           <button type="button" class="analytics-overview-remove" onclick="removeAnalyticsOverviewCard('calories')" aria-label="Remove this card from the Overview">×</button></div>
+          <div class="analytics-overview-slot" data-overview-card="completeDayIntake">
+          <button id="analyticsOverviewCompleteDayIntakeCard" type="button" class="tracking-stat analytics-overview-card analytics-overview-action" data-analytics-destination="nutrition" onclick="openAnalyticsOverviewDestination('nutrition')" aria-label="Open Nutrition analytics from Complete-day intake">
+            <span class="label">Complete-day intake</span><span class="value" id="analyticsOverviewCompleteDayIntakeValue" data-analytics-value-key="overview-complete-day-intake">—</span><span class="meta" id="analyticsOverviewCompleteDayIntakeMeta">Explicitly Complete days only</span><span class="analytics-overview-card-action">View Nutrition →</span>
+          </button>
+          <button type="button" class="analytics-overview-remove" onclick="removeAnalyticsOverviewCard('completeDayIntake')" aria-label="Remove this card from the Overview">×</button></div>
           <div class="analytics-overview-slot" data-overview-card="protein">
           <button id="analyticsOverviewProteinCard" type="button" class="tracking-stat analytics-overview-card analytics-overview-action" data-analytics-destination="nutrition" onclick="openAnalyticsOverviewDestination('nutrition')" aria-label="Open Nutrition analytics from average protein">
             <span class="label">Average protein</span><span class="value" id="analyticsOverviewProteinValue" data-analytics-value-key="overview-protein">—</span><span class="analytics-card-trend"><span class="analytics-sparkline" id="analyticsOverviewProteinSpark" aria-hidden="true"></span><span class="analytics-change-chip hidden" id="analyticsOverviewProteinChange"></span></span><span class="meta" id="analyticsOverviewProteinMeta">Per food-logged day</span><span class="analytics-overview-card-action">View Nutrition →</span>
@@ -3389,7 +3475,7 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
           <div id="analyticsOverviewAddList" class="analytics-overview-add-list" role="group" aria-label="Cards you can add"></div>
           <button type="button" class="analytics-overview-reset" onclick="resetAnalyticsOverviewCards()">Reset to default</button>
         </div>
-        <p class="text-xs muted mt-3" data-info-note>Calorie and protein averages use food-logged days and are compared with your daily goals. The Median switch shows the middle food-logged day instead of the average for calories, protein, carbs, fat and protein per body weight, so one unusual day moves it less. Coverage uses calendar days. Weight change uses the first and last measurements in the selected range. Tap Edit to add, remove or reorder cards. Near calorie goal counts food-logged days within 10% of the calorie goal. Weekly weight rate is the least-squares slope across the weigh-ins in the range (3 or more, spanning at least 7 days). Protein per body weight divides average protein by the average weigh-in in the range (or the latest one before it). Aerobic minutes count moderate minutes once and hard minutes twice (WHO 2020); easy minutes are not counted.</p>
+        <p class="text-xs muted mt-3" data-info-note>Calorie and protein averages use food-logged days and are compared with your daily goals. Complete-day intake is a separate arithmetic mean of recorded calories on explicitly Complete, eligible days; excluded, Partial, unconfirmed and integrity-blocked days are not treated as zero. It includes an explicitly Complete day with no food entries as zero, and its value is withheld when profile-wide diary integrity issues exist. It is descriptive intake, not expenditure or energy balance. The Median switch (under the date range) shows the middle day instead of the average, here and on every other tab, including Complete-day intake. Today's food counts once today is marked Complete; with Complete days only, only Complete days count. Coverage uses calendar days, counting today only once it is Complete. Weight change uses the first and last measurements in the selected range. Tap Edit to add, remove or reorder cards. Near calorie goal counts food-logged days within 10% of the calorie goal. Weekly weight rate is the least-squares slope across the weigh-ins in the range (3 or more, spanning at least 7 days). Protein per body weight divides average protein by the average weigh-in in the range (or the latest one before it). Aerobic minutes count moderate minutes once and hard minutes twice (WHO 2020); easy minutes are not counted.</p>
       </section>
       <section class="panel p-4 mb-4" aria-label="Detected patterns">
         <div class="flex items-center justify-between gap-2 mb-2"><h3 class="font-semibold">Detected patterns</h3><span id="analyticsPatternsMeta" class="text-xs muted"></span></div>
@@ -3424,77 +3510,21 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
         </form>
         <div id="analyticsDateRangeList" class="date-range-list" aria-live="polite"></div>
       </section>
-      <section id="analyticsMaintenanceTdeePanel" class="panel p-4 mb-4" aria-label="Maintenance and dynamic TDEE estimates">
+      <section id="analyticsMaintenanceTdeePanel" class="panel p-4 mb-4" aria-label="Maintenance in logged calories">
         <div class="analytics-maintenance-header">
-          <h3 class="font-semibold analytics-note-title">Maintenance &amp; TDEE <details class="info-tip analytics-maintenance-info"><summary aria-label="Uncertainty interval information" title="Information">i</summary><div class="info-tip-popover">D1's 95% interval describes uncertainty in the mean recorded intake for eligible, observed days, using a calendar-gap-aware serial-dependence method. It does not include systematic reporting error or unknown intake on missing days. D2's 90% and 95% intervals describe fitted baseline PAL/expenditure uncertainty under the fixed Hall model inputs and its serial residual-bootstrap assumptions. They do not include all uncertainty in physiology, intake accuracy, model structure or unobserved activity. The displayed intervals are conditional, not guarantees that actual TDEE lies within them.</div></details></h3>
-          <p class="analytics-maintenance-intro">Calories a day that keep your weight steady, estimated two ways from your food log and weigh-ins. They never change your goals.</p>
+          <h3 class="font-semibold analytics-note-title">Maintenance (logged calories) <details class="info-tip analytics-maintenance-info"><summary aria-label="About the maintenance estimate" title="Information">i</summary><div class="info-tip-popover"><p>The calories you would log each day to keep your trend weight flat, worked out from your food log and weigh-ins with a body-weight model.</p><p>If you usually log a little low or high, that habit is built into both your log and this number, so eating to it still works. It does not tell you how many calories your body truly burns.</p><p>Partial, unconfirmed and unlogged days count with an allowance for what's missing. Days you exclude, or with records that need fixing, are left out. It follows changes in activity and diet after a couple of weeks.</p><p>Limits: it assumes your logging habits stay about the same, so logging more or less carefully looks like a change in maintenance. Water weight from salty or low-carb days is modelled only roughly. Period records are not used.</p><p>The range is a 95% interval. <span id="analyticsMaintenancePredictionNote"></span></p><p>It never changes your goals.</p></div></details></h3>
+          <p class="analytics-maintenance-intro">Logged calories a day that would keep your trend weight flat.</p>
           <span id="analyticsMaintenanceRange" class="analytics-maintenance-period"></span>
         </div>
-        <div class="analytics-maintenance-estimate-grid">
-          <article class="tracking-stat analytics-maintenance-estimate" aria-label="Stable-weight recorded-intake maintenance estimate">
-            <div class="analytics-maintenance-heading"><span>Steady-weight average</span><details class="info-tip analytics-maintenance-info"><summary aria-label="Stable-weight maintenance information" title="Information">i</summary><div class="info-tip-popover">This estimate is the average calorie intake recorded on explicitly Complete, eligible days during a period whose measured weight trend passes the estimator's stability-equivalence test. It describes recorded intake during that period; it is not a direct measurement of metabolism or total daily energy expenditure. Complete is your declaration that logging is finished, not verification that portions or intake are accurate. Systematic under-reporting or over-reporting and differences between logged and unlogged days are not corrected.</div></details></div>
-            <p class="analytics-maintenance-what">What you logged while your weight held steady. Reads low if you under-log.</p>
-            <div id="analyticsMaintenanceD1Value" class="analytics-maintenance-value">—</div>
-            <div id="analyticsMaintenanceD1State" class="analytics-maintenance-state" aria-live="polite">Not calculated</div>
-            <div id="analyticsMaintenanceD1RangeBar" class="analytics-range-viz" aria-hidden="true"></div>
-            <p id="analyticsMaintenanceD1Interval" class="analytics-maintenance-message">A 95% interval appears when the evidence supports an estimate.</p>
-            <details class="analytics-maintenance-more"><summary>Details</summary>
-              <p id="analyticsMaintenanceD1Period" class="analytics-maintenance-meta"></p>
-              <p class="analytics-maintenance-caveat">Recorded intake only. Under-reporting and differences on unlogged days are not identified.</p>
-            </details>
-          </article>
-          <article class="tracking-stat analytics-maintenance-estimate" aria-label="Dynamic model-calibrated TDEE estimate">
-            <div class="analytics-maintenance-heading"><span>Metabolism model</span><details class="info-tip analytics-maintenance-info"><summary aria-label="Dynamic TDEE information" title="Information">i</summary><div class="info-tip-popover">This conditional estimate fits baseline physical-activity level (PAL) to your dated weight observations and explicitly Complete, eligible recorded intake using the Hall 2011 dynamic body-weight model. You do not need to enter PAL in Settings for D2; a configured PAL is used only by standalone forward simulation. Physiological inputs are held fixed. Reporting-bias scenarios test hypothetical actual intake at 80%, 90%, 100%, 110% and 120% of logged intake: below 100% explores possible over-reporting, while above 100% explores possible under-reporting. These scenarios do not measure your personal reporting error or reconstruct diary entries. Recorded zero-intake days are passed to the model unchanged, not clipped or silently excluded. This is not a prolonged-fasting model: a long sequence can drive modeled compartments outside the admissible physiological domain, in which case the estimate is withheld. The fitted value is baseline expenditure on the initial-weight date; the model also calculates an expenditure trajectory as body weight changes. Actual expenditure, reporting bias and unobserved activity changes cannot be separated using diary and scale records alone. The interval is conditional on the specified model and inputs, not a guarantee of actual physiological TDEE.</div></details></div>
-            <p class="analytics-maintenance-what">Calories burned, fitted to your weight change. Assumes accurate logging and steady activity.</p>
-            <div id="analyticsMaintenanceD2Value" class="analytics-maintenance-value">—</div>
-            <div id="analyticsMaintenanceD2State" class="analytics-maintenance-state" aria-live="polite">Not calculated</div>
-            <div id="analyticsMaintenanceD2RangeBar" class="analytics-range-viz" aria-hidden="true"></div>
-            <p id="analyticsMaintenanceD2Interval" class="analytics-maintenance-message">A conditional 95% baseline interval appears when calibration is supported.</p>
-            <p id="analyticsMaintenanceActivityShift" class="analytics-maintenance-message analytics-activity-shift activity-feature hidden" aria-live="polite"></p>
-            <div id="analyticsMaintenanceD2SettingsAction" class="hidden"><button id="analyticsMaintenanceD2SettingsButton" type="button" class="analytics-maintenance-link" onclick="openAnalyticsEnergyModelSettings()">Review Energy Model inputs</button></div>
-            <details class="analytics-maintenance-more"><summary>Details</summary>
-              <p id="analyticsMaintenanceD2Period" class="analytics-maintenance-meta"></p>
-              <p id="analyticsMaintenanceD2Trajectory" class="analytics-maintenance-meta"></p>
-              <p id="analyticsMaintenanceD2Inputs" class="analytics-maintenance-meta"></p>
-              <p id="analyticsMaintenanceD2Sensitivity" class="analytics-maintenance-meta"></p>
-              <p class="analytics-maintenance-caveat">Conditional on recorded-intake accuracy, fixed physiology and the model assumptions. Reporting bias and activity changes remain confounded.</p>
-            </details>
-          </article>
-        </div>
-        <details id="analyticsMaintenanceData" class="analytics-maintenance-unused analytics-maintenance-data">
-        <summary><span>Data behind the estimates</span></summary>
-        <div class="analytics-maintenance-support-grid">
-          <div class="analytics-maintenance-row">
-            <div class="analytics-maintenance-stat-label">Weigh-ins <details class="info-tip analytics-maintenance-info"><summary aria-label="Weight trend information" title="Information">i</summary><div class="info-tip-popover">Raw dots are your original dated scale measurements. In Weight analytics, the green line is a robust local trend that summarizes nearby observations on their actual dates; it does not replace raw records or measure fat mass. Hydration, glycogen, food and fluid in the digestive tract, timing and ordinary scale variation can move short-term readings. Missing dates are not interpolated.</div></details></div>
-            <div class="analytics-maintenance-row-body"><div id="analyticsMaintenanceWeightTrend" class="value">—</div><p id="analyticsMaintenanceWeightMeta" class="analytics-maintenance-meta">Uses dated scale observations.</p>
-            <button type="button" class="analytics-maintenance-link" onclick="setAnalyticsTab('weight')">Open Weight analytics</button></div>
-          </div>
-          <div class="analytics-maintenance-row">
-            <div class="analytics-maintenance-stat-label">Days marked Complete <details class="info-tip analytics-maintenance-info"><summary aria-label="Logging completeness information" title="Information">i</summary><div class="info-tip-popover">Complete means you explicitly marked the day as fully logged. MacroTrack does not infer completeness from food entries, timestamps or calorie totals. The declaration cannot verify portion sizes or reveal systematic under- or over-reporting.</div></details></div>
-            <div class="analytics-maintenance-row-body"><div id="analyticsMaintenanceCompleteness" class="value">—</div><p id="analyticsMaintenanceCompletenessMeta" class="analytics-maintenance-meta">Complete declarations and eligible days are shown separately.</p></div>
-          </div>
-          <div class="analytics-maintenance-row">
-            <div class="analytics-maintenance-stat-label">Days used <details class="info-tip analytics-maintenance-info"><summary aria-label="Data coverage information" title="Information">i</summary><div class="info-tip-popover">Coverage is the proportion of calendar dates in the stated calibration interval that meet the estimator's explicit Complete, integrity and inclusion requirements. Partial, Not confirmed, excluded and integrity-blocked dates are not treated as zero intake. Missing days can cluster or occur during unusual routines and meals, so a high percentage alone does not prove that recorded days represent the full interval.</div></details></div>
-            <div class="analytics-maintenance-row-body"><div id="analyticsMaintenanceCoverage" class="value">—</div><p id="analyticsMaintenanceCoverageMeta" class="analytics-maintenance-meta">The two estimates can use different date ranges.</p></div>
-          </div>
-          <div class="analytics-maintenance-row">
-            <div class="analytics-maintenance-stat-label">Days left out <details class="info-tip analytics-maintenance-info"><summary aria-label="Exclusions information" title="Information">i</summary><div class="info-tip-popover">Only an effective, current Exclude decision removes an otherwise eligible date from an estimator. Partial and Not confirmed dates are unobserved; they are not zero-intake days. Exclusions affect calculations only: the original food diary and weight records remain. You can reverse a future-calibration decision from that date's Diary logging-quality controls. Review acknowledgements record that you inspected a flag; they do not prove an entry was wrong or that every concern was corrected. Review flags identify unusual totals, possible duplicates or data-integrity concerns for inspection. A high or low day may be genuine consumption; a possible duplicate may also be a repeated food. A soft flag is a prompt, not proof of error, and does not automatically remove a day. Hard integrity issues can block an estimator until the underlying record issue is resolved.</div></details></div>
-            <div class="analytics-maintenance-row-body"><div id="analyticsMaintenanceExclusions" class="value">—</div><p id="analyticsMaintenanceReviewMeta" class="analytics-maintenance-meta">Counts are specific to the displayed intervals.</p></div>
-          </div>
-        </div>
-        </details>
-        <details id="analyticsMaintenanceUnusedDays" class="analytics-maintenance-unused hidden" ontoggle="handleAnalyticsMaintenanceUnusedDaysToggle()">
-          <summary><span>Days not used in the estimates</span><span id="analyticsMaintenanceUnusedDayCount" class="analytics-maintenance-unused-count"></span></summary>
-          <div class="analytics-maintenance-unused-body">
-            <p id="analyticsMaintenanceUnusedDayNote" class="analytics-maintenance-meta"></p>
-            <ol id="analyticsMaintenanceUnusedDayList" class="analytics-maintenance-unused-list" aria-label="Dates not used in the estimates"></ol>
-          </div>
-        </details>
+        <div id="analyticsMaintenanceValue" class="analytics-maintenance-value">—</div>
+        <div id="analyticsMaintenanceState" class="analytics-maintenance-state" aria-live="polite">Not calculated</div>
+        <div id="analyticsMaintenanceRangeBar" class="analytics-range-viz" aria-hidden="true"></div>
+        <p id="analyticsMaintenanceInterval" class="analytics-maintenance-message"></p>
+        <ul id="analyticsMaintenanceNeeds" class="analytics-maintenance-needs hidden" aria-label="What the estimate still needs"></ul>
+        <div id="analyticsMaintenanceSettingsAction" class="hidden"><button id="analyticsMaintenanceSettingsButton" type="button" class="analytics-maintenance-link" onclick="openAnalyticsEnergyModelSettings()">Add age, height and sex</button></div>
+        <div id="analyticsMaintenanceHistoryChart" class="analytics-maintenance-history hidden"></div>
+        <p id="analyticsMaintenanceDays" class="analytics-maintenance-meta"></p>
         <p id="analyticsMaintenanceEstimatedShare" class="analytics-maintenance-meta mt-3 hidden"></p>
-        <div id="analyticsMaintenanceCycleContext" class="analytics-maintenance-meta mt-3 hidden" aria-label="Optional cycle-relative weight context">
-          <div class="analytics-maintenance-stat-label mb-1">Optional cycle-relative context <details class="info-tip analytics-maintenance-info"><summary aria-label="Cycle analysis information" title="Information">i</summary><div class="info-tip-popover">Cycle context uses explicitly recorded period-start dates and observed weight measurements to describe patterns within completed intervals. It is individualized and exploratory; missing cycle days are not inferred. Calendar-derived ovulation dates are estimates based on recorded dates and assumptions, not confirmation that ovulation occurred. Neither D1 nor D2 applies a generic menstrual correction, and cycle tracking is not required for either estimate.</div></details></div>
-          <span id="analyticsMaintenanceCycleSummary"></span>
-        </div>
       </section>
       <section class="panel p-4 mb-4" aria-label="Previous-date-range comparison">
         <div class="flex items-center justify-between gap-2 mb-3"><h3 class="font-semibold">Previous date range</h3><span id="analyticsOverviewPreviousRange" class="text-xs muted text-right"></span></div>
@@ -3668,7 +3698,7 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
       <div id="weightStats" class="weight-range-summary-grid"></div>
     </section>
     <section class="panel p-4 mb-4">
-      <div class="flex items-center justify-between gap-2 mb-3"><h3 class="font-semibold">Weight trends</h3><div class="flex items-center gap-2"><button type="button" class="analytics-expand-button" onclick="expandAnalyticsChart('analyticsWeightChart','Weight trends','analyticsWeightLegend')" aria-label="Expand weight trends chart">Expand</button><select id="weightChartUnit" class="field" style="width:auto;max-width:86px;padding:7px 9px" onchange="setWeightChartUnit(this.value)"><option value="lb">lb</option><option value="kg">kg</option></select></div></div>
+      <div class="flex items-center justify-between gap-2 mb-3"><h3 class="font-semibold">Weight trends</h3><div class="flex items-center gap-2"><button type="button" class="analytics-expand-button" onclick="expandAnalyticsChart('analyticsWeightChart','Weight trends','analyticsWeightLegend')" aria-label="Expand weight trends chart">Expand</button><select id="weightChartUnit" class="field hidden" aria-hidden="true" tabindex="-1" onchange="setWeightChartUnit(this.value)"><option value="lb">lb</option><option value="kg">kg</option></select></div></div>
       <div class="tracking-view-tabs" role="tablist" aria-label="Weight graph view">
         <button type="button" id="analyticsWeightTimelineTab" class="tracking-view-tab active" aria-selected="true" onclick="setAnalyticsWeightView('timeline')">Timeline</button>
         <button type="button" id="analyticsWeightCycleDayTab" class="tracking-view-tab" aria-selected="false" onclick="setAnalyticsWeightView('cycleDay')">Cycle day</button>
@@ -3693,7 +3723,7 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
       <p id="analyticsEnergyScatterSummary" class="analytics-energy-summary"></p>
       <div id="analyticsEnergyScatter"></div>
       <div id="analyticsEnergyScatterLegend" class="analytics-legend"><span class="analytics-legend-static"><i style="background:#22c55e"></i>Lost that week</span><span class="analytics-legend-static"><i style="background:#f59e0b"></i>Gained</span><span class="analytics-legend-static"><i style="background:#60a5fa"></i>Your trend</span><span class="analytics-legend-static"><i style="background:#94a3b8"></i>Rule of thumb</span></div>
-      <p id="analyticsEnergyScatterNote" data-info-note></p>
+      <p id="analyticsEnergyScatterNote" data-info-note>Each dot is one week: your average daily calories that week against how much your average weight changed the next week. Where the blue trend line crosses zero is your estimated break-even intake. Green dots lost weight, amber gained; darker dots are more recent. Needs at least 4 weeks with enough logged days and weigh-ins.</p>
     </section>
   </div>
   <div id="weightManagementView" class="analytics-feature-body hidden">
@@ -3796,10 +3826,10 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
 </div>
   </div>
 </div>
-<div id="foodLibraryScreen" class="detail-screen hidden" aria-label="Browse saved and recent foods">
+<div id="foodLibraryScreen" class="detail-screen hidden" aria-label="My foods">
   <div class="detail-header">
     <button type="button" onclick="closeFoodBrowse()" class="secondary rounded-full w-12 h-12 text-2xl" aria-label="Back">‹</button>
-    <h2 class="text-center text-lg font-bold" id="foodLibraryTitle">Browse foods</h2>
+    <h2 class="text-center text-lg font-bold" id="foodLibraryTitle">My foods</h2>
     <div></div>
   </div>
   <div class="detail-body food-library-body">
@@ -3809,12 +3839,12 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
         <label for="foodLibrarySearch" class="compact-label">Find a food</label>
         <details class="info-tip">
           <summary aria-label="AI food search information" title="Information">i</summary>
-          <div class="info-tip-popover">Search your saved foods instantly. Press Enter or Search to research a new food with Cloudflare AI using this device's current internet location. Review sources and values before logging.</div>
+          <div class="info-tip-popover">Search My foods instantly. Tap a food to log or edit it; tap ☆ to star it; swipe left to remove it. Press Enter or Search to research a new food with Cloudflare AI using this device's current internet location. Review sources and values before logging.</div>
         </details>
       </div>
       <div class="flex gap-2">
         <div class="search-input-wrap">
-          <input id="foodLibrarySearch" class="field search-field" type="search" autocomplete="off" placeholder="Search foods…" oninput="handleFoodSearchInput('library')" onkeydown="if(event.key==='Enter'){event.preventDefault();if(foodBrowseMode!=='saved')searchGeminiFoods('library')}">
+          <input id="foodLibrarySearch" class="field search-field" type="search" autocomplete="off" placeholder="Search my foods…" oninput="handleFoodSearchInput('library')" onkeydown="if(event.key==='Enter'){event.preventDefault();searchGeminiFoods('library')}">
           <button id="foodLibrarySearchClearButton" type="button" class="search-clear-button hidden" onclick="clearFoodSearch('library')" aria-label="Clear food search" title="Clear search">×</button>
         </div>
         <button id="foodLibraryOnlineSearchButton" type="button" class="primary food-library-online-button px-3" onclick="searchGeminiFoods('library')"><span aria-hidden="true">✧</span> Search</button>
@@ -3834,17 +3864,17 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
 
 <div id="foodModal" class="modal hidden">
   <div class="modal-content food-modal-content">
-    <div class="food-modal-header"><div class="min-w-0"><h2 class="text-xl font-bold" id="foodModalTitle">Add food</h2><p id="foodModalContext" class="food-modal-context">Adding to today</p></div><button type="button" onclick="closeFoodModal()" class="muted text-3xl leading-none px-2" aria-label="Close">×</button></div>
+    <div class="food-modal-header"><div class="min-w-0"><h2 class="text-xl font-bold" id="foodModalTitle">Add food</h2><p id="foodModalContext" class="food-modal-context">Adding to today</p></div><div class="food-modal-header-actions"><button type="button" id="foodModalStarButton" class="food-star-toggle" aria-pressed="false" aria-label="Star this food" title="Star" onclick="toggleFoodModalStar()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg></button><button type="button" onclick="closeFoodModal()" class="muted text-3xl leading-none px-2" aria-label="Close">×</button></div></div>
     <div class="food-modal-body">
       <div class="space-y-3">
       <div class="food-identity min-w-0">
         <div class="min-w-0">
           <button type="button" id="foodNameDisplay" class="identity-display" onclick="editFoodIdentity('name')" aria-label="Edit food name"><span id="foodNameDisplayText">Food name</span><span class="identity-edit-icon" aria-hidden="true">✎</span></button>
-          <input id="foodName" class="field hidden identity-input" type="text" aria-label="Food name" placeholder="Food name" autocomplete="off" onblur="finishFoodIdentityEdit('name')" onkeydown="foodIdentityKeydown(event,'name')">
+          <input id="foodName" class="field hidden identity-input" type="text" aria-label="Food name" placeholder="Food name" autocomplete="off" autocapitalize="words" onblur="finishFoodIdentityEdit('name')" onkeydown="foodIdentityKeydown(event,'name')">
         </div>
         <div class="min-w-0">
           <button type="button" id="foodBrandDisplay" class="identity-display" onclick="editFoodIdentity('brand')" aria-label="Edit brand"><span id="foodBrandDisplayText">Brand</span><span class="identity-edit-icon" aria-hidden="true">✎</span></button>
-          <input id="foodBrand" class="field hidden identity-input" type="text" aria-label="Brand" placeholder="Brand (optional)" autocomplete="off" onblur="finishFoodIdentityEdit('brand')" onkeydown="foodIdentityKeydown(event,'brand')">
+          <input id="foodBrand" class="field hidden identity-input" type="text" aria-label="Brand" placeholder="Brand (optional)" autocomplete="off" autocapitalize="words" onblur="finishFoodIdentityEdit('brand')" onkeydown="foodIdentityKeydown(event,'brand')">
         </div>
       </div>
 
@@ -3927,9 +3957,6 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
             <div><label class="text-xs muted block mb-1" for="foodVitaminC">Vitamin C (% DV)</label><input id="foodVitaminC" class="field" type="number" min="0" step="any" placeholder="e.g. 15"></div>
             <div><label class="text-xs muted block mb-1" for="foodCalcium">Calcium (% DV)</label><input id="foodCalcium" class="field" type="number" min="0" step="any" placeholder="e.g. 20"></div>
             <div><label class="text-xs muted block mb-1" for="foodIron">Iron (% DV)</label><input id="foodIron" class="field" type="number" min="0" step="any" placeholder="e.g. 8"></div>
-            <input id="foodVitaminD" type="hidden" value="">
-            <input id="foodSugarAlcohols" type="hidden" value="">
-            <input id="foodCalciumMg" type="hidden" value="">
           </div>
         </details>
         <div id="labelPhotoPreview" class="hidden shrink-0">
@@ -3946,8 +3973,8 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
       </div>
     </div>
     <div class="food-modal-footer">
-      <button type="button" onclick="saveFoodTemplate()" class="secondary rounded-xl">☆ Save to My Foods</button>
-      <button type="button" onclick="saveFood()" class="primary rounded-xl">Add to diary</button>
+      <button type="button" id="foodSaveOnlyButton" onclick="saveFoodWithoutLogging()" class="secondary rounded-xl">Save without logging</button>
+      <button type="button" id="foodLogButton" onclick="saveFood()" class="primary rounded-xl">Log</button>
     </div>
   </div>
 </div>
@@ -4015,7 +4042,7 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
 <div id="recentFoodDuplicateModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="recentFoodDuplicateTitle">
   <div class="modal-content">
     <h2 id="recentFoodDuplicateTitle" class="text-lg font-bold">Possible duplicate food</h2>
-    <p class="text-sm muted mt-2">This looks similar to a food already in Recently Logged Foods.</p>
+    <p class="text-sm muted mt-2">This looks similar to a food already in My foods.</p>
     <div id="recentFoodDuplicateDetails" class="panel rounded-xl p-3 mt-3 text-sm"></div>
     <p class="text-sm muted mt-3">Overwrite the existing food information, or keep both entries?</p>
     <div class="flex flex-col gap-2 mt-4">
@@ -4127,23 +4154,19 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
           <h3 class="font-semibold">Energy model inputs</h3>
           <details class="info-tip info-tip-centered">
             <summary aria-label="Energy model inputs information" title="Information">i</summary>
-            <div class="info-tip-popover">These optional, profile-specific physiological inputs initialize the Hall 2011 adult body-weight model. Analytics uses that model for the conditional Dynamic TDEE (D2) estimate: it fits baseline physical activity level (PAL) to your explicitly Complete, eligible diary days and dated weight records, then reports a model-based estimate of baseline energy expenditure at the initial weight date. It is not a direct measurement of energy expenditure or metabolism. The estimate assumes recorded intake is accurate and that these fixed inputs and the model assumptions hold; systematic intake-reporting error and unobserved activity changes cannot be separated from expenditure. D2 fits PAL itself; a configured PAL is used only for standalone forward simulation. Stable-weight maintenance (D1) does not use these inputs.</div>
+            <div class="info-tip-popover">Optional, per profile. Age, height and equation sex set the maintenance estimate's starting point (Mifflin–St Jeor RMR × 1.6, lowered about 10% for typical under-logging) and initial body composition in the Hall 2011 body-weight model. A measured RMR replaces the Mifflin–St Jeor prediction; a dated body-fat measurement sets or corrects body composition. Without them the estimate still works but starts with a wider range. These values are never inferred from the Blue/Pink profile or cycle records.</div>
           </details>
         </div>
         <details id="energyModelInputsDisclosure" class="other-goals-disclosure">
           <summary><span>Configure model inputs</span><span class="text-xs muted font-normal">Optional</span></summary>
           <div class="other-goals-content space-y-3">
-            <div class="text-xs muted" style="display:flex;align-items:center;gap:6px"><span>Age and height are required; leave anything unknown blank.</span><details class="info-tip info-tip-right"><summary aria-label="About the model inputs" title="Information">i</summary><div class="info-tip-popover">Dynamic calibration requires age, height and a supported equation parameterization; it estimates baseline PAL from the selected diary and weight period. A configured PAL is required only for standalone forward simulation. Leave unknown values blank; MacroTrack will not infer them from the Blue/Pink profile or cycle records. Any manually supplied body-fat or RMR value must include its measurement date and match the explicitly selected starting-weight date.</div></details></div>
+            <div class="text-xs muted" style="display:flex;align-items:center;gap:6px"><span>Leave anything unknown blank.</span><details class="info-tip info-tip-right"><summary aria-label="About the model inputs" title="Information">i</summary><div class="info-tip-popover">Leave unknown values blank; MacroTrack does not infer them from the Blue/Pink profile or cycle records. A body-fat or RMR value needs its measurement date.</div></details></div>
             <div class="grid grid-cols-2 gap-2">
-              <div><label class="text-xs muted block mb-1" for="energyModelAgeYears">Age at simulation start (years)</label><input id="energyModelAgeYears" type="number" min="18" max="120" step="1" inputmode="numeric" class="field" placeholder="Required"></div>
-              <div><label class="text-xs muted block mb-1" for="energyModelHeightCm">Height (cm)</label><input id="energyModelHeightCm" type="number" min="100" max="250" step="0.1" inputmode="decimal" class="field" placeholder="Required"></div>
+              <div><label class="text-xs muted block mb-1" for="energyModelAgeYears">Age (years)</label><input id="energyModelAgeYears" type="number" min="18" max="120" step="1" inputmode="numeric" class="field" placeholder="Optional"></div>
+              <div><label class="text-xs muted block mb-1" for="energyModelHeightCm">Height (cm)</label><input id="energyModelHeightCm" type="number" min="100" max="250" step="0.1" inputmode="decimal" class="field" placeholder="Optional"></div>
               <div class="col-span-2">
-                <div class="flex items-center gap-2 mb-1"><label class="text-xs muted" for="energyModelSexParameterization">Equation sex parameterization</label><details class="info-tip info-tip-centered"><summary aria-label="Equation sex parameterization information" title="Information">i</summary><div class="info-tip-popover">The published model's initialization equations provide male and female parameterizations. This selects an equation, not gender identity. It is never inferred from profile theme or menstrual tracking. If neither parameterization is appropriate, leave it blank; a simulation will remain unavailable.</div></details></div>
+                <div class="flex items-center gap-2 mb-1"><label class="text-xs muted" for="energyModelSexParameterization">Equation sex parameterization</label><details class="info-tip info-tip-centered"><summary aria-label="Equation sex parameterization information" title="Information">i</summary><div class="info-tip-popover">The published model's initialization equations provide male and female parameterizations. This selects an equation, not gender identity. It is never inferred from profile theme or menstrual tracking. If neither is appropriate, leave it blank; the estimate then starts with a wider range.</div></details></div>
                 <select id="energyModelSexParameterization" class="field"><option value="">Not specified</option><option value="male">Male equation parameterization</option><option value="female">Female equation parameterization</option></select>
-              </div>
-              <div class="col-span-2">
-                <div class="flex items-center gap-2 mb-1"><label class="text-xs muted" for="energyModelPal">Physical activity level (PAL)</label><details class="info-tip info-tip-centered"><summary aria-label="Physical activity level information" title="Information">i</summary><div class="info-tip-popover">PAL is total daily energy expenditure divided by resting metabolic rate. It describes overall activity, not workout-day counts. NIDDK describes typical values around 1.4–2.5; values outside that range are retained but require careful review.</div></details></div>
-                <input id="energyModelPal" type="number" min="1" max="4" step="0.01" inputmode="decimal" class="field" placeholder="Optional for D2">
               </div>
               <div>
                 <div class="flex items-center gap-2 mb-1"><label class="text-xs muted" for="energyModelBodyFatPercent">Initial body fat (%)</label><details class="info-tip info-tip-centered"><summary aria-label="Initial body fat information" title="Information">i</summary><div class="info-tip-popover">Optional. When blank, the Hall model uses a published height-, weight-, age- and equation-sex-based regression. Enter a defensible measured value only; no estimate is silently clipped.</div></details></div>
@@ -4563,7 +4586,7 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
           <span>Shared workspace</span>
           <details class="info-tip info-tip-centered">
             <summary aria-label="Shared workspace information" title="Information">i</summary>
-            <div class="info-tip-popover">Each profile has its own diary and tracking history. Saved and recent foods are shared; shared workspace data is encrypted before sync.</div>
+            <div class="info-tip-popover">Each profile has its own diary, tracking history and My foods. Meals are shared; shared workspace data is encrypted before sync.</div>
           </details>
         </div>
       <div id="sharedWorkspaceSection" class="border-t border-slate-700 pt-4">
@@ -4581,7 +4604,7 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
         </div>
         <div id="sharedWorkspaceConnected" class="hidden rounded-xl border border-slate-700 p-3 mt-3">
           <div class="flex items-center justify-between gap-2"><strong id="sharedWorkspaceTitle" class="text-sm">Shared space connected</strong><span id="sharedSyncIndicator" class="text-xs text-emerald-300">Connected</span></div>
- <p id="sharedWorkspaceStatus" class="text-xs muted mt-1">Each profile has separate tracking records and preferences. Saved foods and recent foods are shared.</p>
+ <p id="sharedWorkspaceStatus" class="text-xs muted mt-1">Each profile has its own tracking records, preferences and My foods. Meals are shared.</p>
  <div class="grid grid-cols-2 gap-2 mt-3">
  <button id="sharedInviteCreateButton" type="button" class="secondary py-3" onclick="createSharedInvitation()">Invite partner</button>
  <button type="button" class="secondary py-3" onclick="syncSharedWorkspaceNow(true)">Sync now</button>
@@ -4708,20 +4731,22 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
     <div class="settings-modal-body">
       <div class="settings-modal-header"><h2 id="referenceTitle" class="text-xl font-bold">Sources &amp; facts</h2><button type="button" onclick="closeReferenceInfo()" class="settings-modal-close muted" aria-label="Close sources">×</button></div>
       <p class="text-sm muted mb-3">Background for reading your Analytics. Facts link to their sources; MacroTrack's own method choices are labelled as such. General information, not medical advice.</p>
-      <section class="reference-section"><h3>Menstrual cycle</h3><ul><li>Usual cycle length is 24–38 days, counted from one period's day 1 to the next. Cycles count as regular when the shortest and longest differ by 7–9 days or less (7 days at ages 26–41, 9 days otherwise). <span class="reference-source">Source: <a href="https://www.ncbi.nlm.nih.gov/books/NBK500020/" target="_blank" rel="noopener noreferrer">FIGO 2018 via StatPearls</a></span></li><li>Only about 13% of cycles are exactly 28 days; the average in 612,613 app-tracked cycles was 29.3 days. The luteal phase (ovulation to period) averaged 12.4 days and the follicular phase 16.9 days, so most variation happens before ovulation. <span class="reference-source">Source: <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC6710244/" target="_blank" rel="noopener noreferrer">Bull et al. 2019, npj Digital Medicine</a></span></li><li>MacroTrack places ovulation 13 days before the next period (between that 12.4-day mean and the ~14 days found in older hormone studies). It is an estimate; individual ovulation varies by several days, so never use it for contraception. <span class="reference-source">MacroTrack method</span></li><li>The 5 days before a period are shown as 'late luteal' because that is the window used to diagnose premenstrual syndrome. <span class="reference-source">Source: <a href="https://www.aafp.org/pubs/afp/issues/2016/0801/p236.html" target="_blank" rel="noopener noreferrer">AAFP 2016 review of ACOG criteria</a></span></li><li>Energy intake is higher in the luteal than the follicular phase by about 168 kcal/day on average, with wide differences between studies in how phases and intake were measured. <span class="reference-source">Source: <a href="https://pubmed.ncbi.nlm.nih.gov/39008822/" target="_blank" rel="noopener noreferrer">Tucker et al. 2025 meta-analysis, Nutrition Reviews</a></span></li><li>Self-reported fluid retention is lowest mid-follicular, rises around ovulation and peaks on the first day of bleeding, so short-term weight bumps around a period are expected. <span class="reference-source">Source: <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC3154522/" target="_blank" rel="noopener noreferrer">White et al. 2011, Obstetrics and Gynecology International</a></span></li></ul></section><section class="reference-section"><h3>Weight and energy</h3><ul><li>The '3,500 kcal per lb / 7,700 kcal per kg' rule is a simplification. Leaner bodies and the first weeks of a change lose more water and lean tissue, so weight moves more per calorie than the rule predicts; over time, metabolism adapts and progress slows. <span class="reference-source">Source: <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC2376744/" target="_blank" rel="noopener noreferrer">Hall 2008, International Journal of Obesity</a></span></li><li>Daily weigh-ins move with water, salt, food in the gut and glycogen. Trends over several weeks are more meaningful than any single day. <span class="reference-source">MacroTrack method</span></li></ul></section><section class="reference-section"><h3>How MacroTrack calculates</h3><ul><li>Detected patterns: a fixed list of tests (rank correlation, Welch's t-test, Mann–Kendall trend test, exact binomial test) runs on the selected range. Only results passing a 5% false-discovery-rate check across every test are shown: 'Evidence' below 5%, 'Strong evidence' below 1%. They are associations in your logs, not causes. <span class="reference-source">Source: <a href="https://doi.org/10.1111/j.2517-6161.1995.tb02031.x" target="_blank" rel="noopener noreferrer">Benjamini & Hochberg 1995</a></span></li><li>Trend lines use the Theil–Sen method (the median of all pairwise slopes), which resists one-off outliers. <span class="reference-source">MacroTrack method</span></li><li>App design choices, not literature values: a gap of at least 1.75× your typical cycle is treated as a missed period log; the next-period range is about ±1.3 standard deviations of your recent cycles (≈80%), at least ±2 days; 'weight vs trend' compares each weigh-in with the median of weigh-ins within ±14 days. <span class="reference-source">MacroTrack method</span></li><li>Maintenance & TDEE (D1, D2) use their own documented methods; open the information buttons on that panel for details. <span class="reference-source">MacroTrack method</span></li></ul></section>
+      <section class="reference-section"><h3>Menstrual cycle</h3><ul><li>Usual cycle length is 24–38 days, counted from one period's day 1 to the next. Cycles count as regular when the shortest and longest differ by 7–9 days or less (7 days at ages 26–41, 9 days otherwise). <span class="reference-source">Source: <a href="https://www.ncbi.nlm.nih.gov/books/NBK500020/" target="_blank" rel="noopener noreferrer">FIGO 2018 via StatPearls</a></span></li><li>Only about 13% of cycles are exactly 28 days; the average in 612,613 app-tracked cycles was 29.3 days. The luteal phase (ovulation to period) averaged 12.4 days and the follicular phase 16.9 days, so most variation happens before ovulation. <span class="reference-source">Source: <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC6710244/" target="_blank" rel="noopener noreferrer">Bull et al. 2019, npj Digital Medicine</a></span></li><li>MacroTrack places ovulation 13 days before the next period (between that 12.4-day mean and the ~14 days found in older hormone studies). It is an estimate; individual ovulation varies by several days, so never use it for contraception. <span class="reference-source">MacroTrack method</span></li><li>The 5 days before a period are shown as 'late luteal' because that is the window used to diagnose premenstrual syndrome. <span class="reference-source">Source: <a href="https://www.aafp.org/pubs/afp/issues/2016/0801/p236.html" target="_blank" rel="noopener noreferrer">AAFP 2016 review of ACOG criteria</a></span></li><li>Energy intake is higher in the luteal than the follicular phase by about 168 kcal/day on average, with wide differences between studies in how phases and intake were measured. <span class="reference-source">Source: <a href="https://pubmed.ncbi.nlm.nih.gov/39008822/" target="_blank" rel="noopener noreferrer">Tucker et al. 2025 meta-analysis, Nutrition Reviews</a></span></li><li>Self-reported fluid retention is lowest mid-follicular, rises around ovulation and peaks on the first day of bleeding, so short-term weight bumps around a period are expected. <span class="reference-source">Source: <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC3154522/" target="_blank" rel="noopener noreferrer">White et al. 2011, Obstetrics and Gynecology International</a></span></li></ul></section><section class="reference-section"><h3>Weight and energy</h3><ul><li>The '3,500 kcal per lb / 7,700 kcal per kg' rule is a simplification. Leaner bodies and the first weeks of a change lose more water and lean tissue, so weight moves more per calorie than the rule predicts; over time, metabolism adapts and progress slows. <span class="reference-source">Source: <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC2376744/" target="_blank" rel="noopener noreferrer">Hall 2008, International Journal of Obesity</a></span></li><li>Daily weigh-ins move with water, salt, food in the gut and glycogen. Trends over several weeks are more meaningful than any single day. <span class="reference-source">MacroTrack method</span></li></ul></section><section class="reference-section"><h3>How MacroTrack calculates</h3><ul><li>Detected patterns: a fixed list of checks (Welch's t-test, Fisher's exact test, a weekly weight-slope comparison) runs on the selected date range: sleep, steps, sodium and protein against eating, hunger and next-morning weight; weekdays and foods against calories; and changes in the pace of weight change. Only results passing a 5% false-discovery-rate check across every test are shown: 'Evidence' below 5%, 'Strong evidence' below 1%. They are associations in your logs, not causes. <span class="reference-source">Source: <a href="https://doi.org/10.1111/j.2517-6161.1995.tb02031.x" target="_blank" rel="noopener noreferrer">Benjamini & Hochberg 1995</a></span></li><li>Trend lines use the Theil–Sen method (the median of all pairwise slopes), which resists one-off outliers. <span class="reference-source">MacroTrack method</span></li><li>App design choices, not literature values: a gap of at least 1.75× your typical cycle is treated as a missed period log; the next-period range is about ±1.3 standard deviations of your recent cycles (≈80%), at least ±2 days; 'weight vs trend' compares each weigh-in with the median of weigh-ins within ±14 days. <span class="reference-source">MacroTrack method</span></li><li>Maintenance (logged calories) uses a body-weight model of your food log and weigh-ins; open its information button for details. <span class="reference-source">MacroTrack method</span></li></ul></section>
     </div>
   </div>
 </div>
 <div id="analyticsChartExpandOverlay" class="analytics-chart-expand-overlay" hidden onclick="handleAnalyticsChartExpandBackdrop(event)" role="presentation">
   <section id="analyticsChartExpandDialog" class="analytics-chart-expand-dialog" role="dialog" aria-modal="true" aria-labelledby="analyticsChartExpandTitle" tabindex="-1">
-    <div class="analytics-chart-expand-header"><h2 id="analyticsChartExpandTitle" class="font-semibold">Expanded chart</h2><div class="analytics-chart-expand-actions"><button id="analyticsChartExpandReset" type="button" class="analytics-range-reset hidden" onclick="resetExpandedAnalyticsChartView()" aria-label="Reset the chart view and the date range before zooming"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 8a4.5 4.5 0 1 0 1.4-3.3M3.5 2.5v2.6h2.6"/></svg>Reset view</button><button id="analyticsChartExpandClose" type="button" class="secondary rounded-full px-3 py-2 text-sm" onclick="closeExpandedAnalyticsChart()">Done</button></div></div>
+    <div class="analytics-chart-expand-header"><h2 id="analyticsChartExpandTitle" class="font-semibold">Expanded chart</h2><div class="analytics-chart-expand-actions"><span id="analyticsChartExpandHistory" class="analytics-range-history hidden" role="group" aria-label="Date range history"></span><button id="analyticsChartExpandReset" type="button" class="analytics-range-reset hidden" onclick="resetExpandedAnalyticsChartView()" aria-label="Reset the chart view and the date range before zooming"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 8a4.5 4.5 0 1 0 1.4-3.3M3.5 2.5v2.6h2.6"/></svg>Reset view</button><button id="analyticsChartExpandClose" type="button" class="secondary rounded-full px-3 py-2 text-sm" onclick="closeExpandedAnalyticsChart()">Done</button></div></div>
     <p id="analyticsChartExpandHint" class="analytics-chart-expand-hint hidden">Pinch to zoom in · drag from empty space to set those dates · press and hold, then drag to set dates · drag from a point to read values</p>
+    <div id="analyticsChartExpandSummary" class="analytics-chart-expand-summary" aria-live="polite" hidden></div>
     <div id="analyticsChartExpandContent" class="analytics-chart-expand-content"></div>
     <div id="analyticsChartExpandLegend" class="analytics-legend px-3 pb-3"></div>
   </section>
 </div>
 <div id="analyticsChartTooltip" class="analytics-chart-tooltip hidden" role="tooltip" aria-live="polite"></div>
 <div id="toast" class="hidden" role="status" aria-live="polite"></div>
+
 
 
 <div id="macroTrackIsolatedBoot" style="position:fixed;inset:0;z-index:99990;background:#090e18;color:#fff;display:grid;place-items:center;padding:24px;font:14px system-ui;text-align:center">
@@ -4731,7 +4756,7 @@ body[data-color-mode="light"] .home-cardio-indicator[data-effort="hard"]{color:#
 (function(){
  const start=()=>Promise.all([window.__macroTrackStorageReady,document.readyState==="loading"?new Promise(r=>document.addEventListener("DOMContentLoaded",r,{once:true})):Promise.resolve()]).then(()=>{
    const script=document.createElement("script");script.src="./app.js";script.onload=()=>document.getElementById("macroTrackIsolatedBoot")?.remove();
-   script.onerror=()=>{const boot=document.getElementById("macroTrackIsolatedBoot");if(boot)boot.textContent="MacroTrack could not load app.js. Verify that the app files were uploaded to the same folder and reload.";};
+   script.onerror=()=>{const boot=document.getElementById("macroTrackIsolatedBoot");if(boot)boot.textContent="MacroTrack could not load app.js. Verify that app files are in the same folder and reload.";};
    document.body.appendChild(script);
  }).catch(()=>{});
  start();
